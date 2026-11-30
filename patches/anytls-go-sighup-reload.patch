@@ -1,0 +1,91 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index d897816..e906bc8 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -10,6 +10,8 @@ import (
+ 	"io"
+ 	"net"
+ 	"os"
++	"os/signal"
++	"syscall"
+ 	"time"
+ 
+ 	"github.com/sirupsen/logrus"
+@@ -18,6 +20,12 @@ import (
+ var passwordSha256 []byte
+ 
+ func main() {
++	// Register SIGHUP before anything else: an unhandled SIGHUP terminates the
++	// process, so a reload that races with startup must not kill the server.
++	// Signals that arrive early stay buffered until the reload goroutine runs.
++	hup := make(chan os.Signal, 1)
++	signal.Notify(hup, syscall.SIGHUP)
++
+ 	listen := flag.String("l", "0.0.0.0:8443", "server listen port")
+ 	password := flag.String("p", "", "password")
+ 	paddingScheme := flag.String("padding-scheme", "", "padding-scheme")
+@@ -27,21 +35,11 @@ func main() {
+ 		logrus.Fatalln("please set password")
+ 	}
+ 	if *paddingScheme != "" {
+-		if f, err := os.Open(*paddingScheme); err == nil {
+-			b, err := io.ReadAll(f)
+-			if err != nil {
+-				logrus.Fatalln(err)
+-			}
+-			if padding.UpdatePaddingScheme(b) {
+-				logrus.Infoln("loaded padding scheme file:", *paddingScheme)
+-			} else {
+-				logrus.Errorln("wrong format padding scheme file:", *paddingScheme)
+-			}
+-			f.Close()
+-		} else {
++		if err := loadPaddingScheme(*paddingScheme); err != nil {
+ 			logrus.Fatalln(err)
+ 		}
+ 	}
++	watchPaddingReload(*paddingScheme, hup)
+ 
+ 	logLevel, err := logrus.ParseLevel(os.Getenv("LOG_LEVEL"))
+ 	if err != nil {
+@@ -78,3 +76,40 @@ func main() {
+ 		go handleTcpConnection(ctx, c, server)
+ 	}
+ }
++
++// loadPaddingScheme reads the padding scheme file and swaps it in atomically.
++// A malformed file is reported but keeps the scheme that is already active.
++func loadPaddingScheme(path string) error {
++	f, err := os.Open(path)
++	if err != nil {
++		return err
++	}
++	defer f.Close()
++	b, err := io.ReadAll(f)
++	if err != nil {
++		return err
++	}
++	if padding.UpdatePaddingScheme(b) {
++		logrus.Infoln("loaded padding scheme file:", path, "md5:", padding.DefaultPaddingFactory.Load().Md5)
++	} else {
++		logrus.Errorln("wrong format padding scheme file:", path)
++	}
++	return nil
++}
++
++// watchPaddingReload re-reads the padding scheme file on SIGHUP.
++// Established sessions are untouched; clients pick up the new scheme
++// through cmdUpdatePaddingScheme the next time they open a session.
++func watchPaddingReload(path string, sig <-chan os.Signal) {
++	go func() {
++		for range sig {
++			if path == "" {
++				logrus.Warnln("SIGHUP received but -padding-scheme is not set, nothing to reload")
++				continue
++			}
++			if err := loadPaddingScheme(path); err != nil {
++				logrus.Errorln("reload padding scheme:", err)
++			}
++		}
++	}()
++}
