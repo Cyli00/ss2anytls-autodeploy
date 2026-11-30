@@ -67,8 +67,12 @@ bash anytls-exit.sh            # 安装 / 重装（保留端口、密码和当�
 - **只需要更新服务端。** 客户端每次新建会话都会上报自己当前 scheme 的 md5，服务端发现不一致，就通过 `cmdUpdatePaddingScheme` 下发新方案，之后的新会话都会使用它。B 端 sing-box 不需要任何改动。
 - **轮换不断连。** 安装的是本仓库 CI 构建的 anytls-go（上游 v0.0.13 + [`patches/anytls-go-sighup-reload.patch`](patches/anytls-go-sighup-reload.patch)），收到 SIGHUP 时热加载 scheme 文件，已建立的连接不受影响。相比之下，sing-box 的 reload 会关闭并重建整个实例，所有连接都会断开。
 - **出错不生效。** 每份新 scheme 都先经过严格校验，不合格就保留当前 scheme；之后才写入文件并热加载。
+- **开机补跑也安全。** timer 设了 `Persistent=true`，停机错过的轮换会在开机后补跑。为防止 SIGHUP 在服务刚启动、还没注册信号处理器时到达：补丁把信号注册放在 `main()` 第一行；轮换前会等服务进程至少运行 3 秒；服务配置了 `RestartForceExitStatus=SIGHUP`，万一被 SIGHUP 终止也会被自动拉起。
+- **定时与手动轮换不会冲突。** `rotate` 和 `pool` 用 `flock` 串行执行。
 
 ### 管理命令
+
+以下命令都需要 root 权限：
 
 ```bash
 bash anytls-exit.sh padding    # 查看当前 scheme、md5、是否支持热加载、下次轮换时间
@@ -88,7 +92,9 @@ anytls-padding pool [N]        # 重新生成 N 份固定 scheme（pool 模式�
 安装时选择，保存在 `/etc/anytls/config.env` 的 `PADDING_MODE` 中：
 
 - `random`（默认）：每次轮换时现场随机生成一份新 scheme。
-- `pool`：安装时在服务器本机随机生成 5 份固定 scheme，按顺序轮流使用。可以手动编辑或删除 `/etc/anytls/padding-pool/` 中的文件，也可以用 `anytls-padding pool` 重新生成。
+- `pool`：安装时在服务器本机随机生成 5 份固定 scheme（`scheme-01.txt` ~ `scheme-05.txt`），按文件名顺序轮流使用。
+  - 只识别 `/etc/anytls/padding-pool/` 下名为 `scheme-*.txt` 的文件，可以手动编辑、增删，也可以用 `anytls-padding pool [N]` 整体重新生成（先全部生成并校验通过，才替换旧池）。
+  - 池中至少要有 2 份。如果轮到的那份被手动改坏、没通过校验，轮换会保留当前 scheme，并且一直停在这里，直到你修好那份文件。用 `anytls-padding validate` 可以先检查。
 
 固定 scheme 不放在仓库里：仓库是公开的，写进去就等于公开了特征。
 
@@ -98,7 +104,9 @@ anytls-padding pool [N]        # 重新生成 N 份固定 scheme（pool 模式�
 ROTATE_TIMES="06:00 15:00" ROTATE_TZ=Asia/Shanghai bash anytls-exit.sh
 ```
 
-时区写进 systemd timer（`OnCalendar=... Asia/Shanghai`）。老版本 systemd 不支持时区写法时，会自动换算成服务器本地时间；遇到夏令时切换，需要重新运行安装。
+- `ROTATE_TIMES` 是空格分隔的 `HH:MM`（24 小时制）；`ROTATE_TZ` 必须是 `UTC` 或 `/usr/share/zoneinfo/` 下存在的时区名。格式不对或时区拼错（例如 `Asia/ShangHai`）会直接报错退出，不会悄悄按 UTC 计算。
+- 设置会保存到 `config.env`，以后重装时如果没有再传这两个变量，会沿用上次的值。
+- 时区写进 systemd timer（`OnCalendar=... Asia/Shanghai`）。老版本 systemd 不支持时区写法时，会换算成服务器本地时间；遇到夏令时切换，需要重新运行安装。
 
 ### scheme 格式与随机生成规则
 
@@ -118,26 +126,36 @@ stop=8                             # 只处理第 0 ~ 7 个包
 - pkt1（settings + 目标地址，实测约 115 ~ 170 字节）取 120 ~ 610
 - pkt2（用户的第一个数据包，通常是内层 TLS ClientHello，带后量子密钥交换时约 2KB）切成 4 ~ 6 片，各片最小值之和 ≥ 2000
 
-校验会拒绝：缺少 `stop` 或 `0`、键 ≥ `stop`、重复的键、非法分片、Windows 换行（CRLF，会导致 `stop` 解析失败）。上游的两个解析器（anytls-go / sing-anytls）都会静默跳过写错的行，所以这一步必须在本地做。
+校验会拒绝以下情况（上游的两个解析器 anytls-go / sing-anytls 都会静默跳过写错的行，所以这一步必须在本地做）：
+
+- 缺少 `stop` 或 `0`；`stop` 不是 1 ~ 32 的十进制整数（含前导零，如 `stop=08`）；键 ≥ `stop`；重复的键
+- 空分片（首尾逗号或连续逗号，如 `1=100-200,`）；以 `c` 开头或结尾；连续的 `c`
+- 非法分片或范围（需满足 `1 ≤ lo ≤ hi ≤ 16384`）；`0` 不是单一范围
+- 空文件、目录等非普通文件；Windows 换行（CRLF，会导致 `stop` 解析失败）；超过 65535 字节
+
+定长分片（`lo == hi`）和超过 1400 字节的分片只给出警告。
 
 ### 服务器上的文件
 
 | 路径 | 说明 |
 | --- | --- |
-| `/etc/anytls/config.env` | 端口、密码、`PADDING_MODE` |
-| `/etc/anytls/padding.txt` | 当前生效的 scheme（`padding.prev.txt` 为上一份） |
+| `/etc/anytls/config.env` | 端口、密码、`PADDING_MODE`、`ROTATE_TIMES`、`ROTATE_TZ`（权限 600） |
+| `/etc/anytls/padding.txt` | 当前生效的 scheme，权限 644 以便 nobody 读取（`padding.prev.txt` 为上一份） |
 | `/etc/anytls/padding-pool/` | pool 模式的固定 scheme |
 | `/usr/local/bin/anytls-padding` | 生成 / 校验 / 轮换工具 |
 | `anytls-padding-rotate.timer` / `.service` | 定时轮换 |
 
 ### 注意事项
 
-- 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建，发布在本仓库 Release `anytls-go-v0.0.13-reload`，安装时会校验 sha256。下载失败或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
+- 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建：上游源码按 commit SHA 锁定，两个架构都检查热加载标记，只有 main 分支会发布到本仓库 Release `anytls-go-v0.0.13-reload`。安装时会校验 sha256。下载失败或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
 - 上游原版收到 SIGHUP 会直接退出，systemd 也不会自动拉起，所以只有补丁版的服务才配置了 `ExecReload`。
 - B 端 sing-box 重启后，第一个会话仍使用默认 scheme，被服务端纠正后才会更新。这是协议本身的设计。
 
 ### 升级 anytls-go 版本
 
-1. 修改 workflow 中的 `ANYTLS_REF`，确认补丁仍能应用（`git apply --check`）
+1. 同时修改 workflow 中的 `ANYTLS_REF` 和 `ANYTLS_SHA`（新 tag 对应的 commit）
 2. 同步修改 `anytls-exit.sh` 中的 `PATCHED_RELEASE_TAG`
-3. 推送到 main，CI 会自动构建并发布新的 Release
+3. 开 PR：[`check.yml`](.github/workflows/check.yml) 会检查补丁能否应用到新 commit、内嵌工具是否与 `anytls-padding.sh` 一致，并跑 shellcheck
+4. 合并到 main 后，CI 会自动构建并发布新的 Release
+
+修改 `anytls-padding.sh` 时，记得同步更新 `anytls-exit.sh` 中 `PADDING_TOOL_EOF` 之间的内嵌副本，两者必须逐字节一致（`check.yml` 会检查）。

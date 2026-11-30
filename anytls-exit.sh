@@ -35,8 +35,10 @@ POOL_DIR="$CONF_DIR/padding-pool"
 ROTATE_UNIT="anytls-padding-rotate"
 ROTATE_SERVICE_FILE="/etc/systemd/system/${ROTATE_UNIT}.service"
 ROTATE_TIMER_FILE="/etc/systemd/system/${ROTATE_UNIT}.timer"
-ROTATE_TIMES="${ROTATE_TIMES:-06:00 15:00}"
-ROTATE_TZ="${ROTATE_TZ:-Asia/Shanghai}"
+ROTATE_TIMES="${ROTATE_TIMES:-}"     # 空格分隔的 HH:MM；未指定时沿用 config.env，再退回默认值
+ROTATE_TZ="${ROTATE_TZ:-}"
+DEFAULT_ROTATE_TIMES="06:00 15:00"
+DEFAULT_ROTATE_TZ="Asia/Shanghai"
 
 TMP_DIR=""
 ARCH=""
@@ -303,7 +305,40 @@ prompt_config() {
         exit 1
     fi
 
+    resolve_rotate_settings
     prompt_padding_mode
+}
+
+# 轮换时间与时区：环境变量 > config.env 中的旧值 > 默认值，并做严格校验
+resolve_rotate_settings() {
+    local -a times
+    local t
+    ROTATE_TIMES="${ROTATE_TIMES:-$(read_conf ROTATE_TIMES | tr -d '"')}"
+    ROTATE_TIMES="${ROTATE_TIMES:-$DEFAULT_ROTATE_TIMES}"
+    ROTATE_TZ="${ROTATE_TZ:-$(read_conf ROTATE_TZ | tr -d '"')}"
+    ROTATE_TZ="${ROTATE_TZ:-$DEFAULT_ROTATE_TZ}"
+
+    read -ra times <<< "$ROTATE_TIMES"
+    if (( ${#times[@]} == 0 )); then
+        print_error "ROTATE_TIMES 不能为空"
+        exit 1
+    fi
+    for t in "${times[@]}"; do
+        if [[ ! "$t" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]; then
+            print_error "ROTATE_TIMES 中的时间无效：'$t'（格式为空格分隔的 HH:MM，例如 \"06:00 15:00\"）"
+            exit 1
+        fi
+    done
+    ROTATE_TIMES="${times[*]}"
+
+    # 拼错的时区（如 Asia/ShangHai）或缺少 tzdata 时，GNU date 会静默按 UTC 计算，必须在这里拦住
+    if [[ "$ROTATE_TZ" != "UTC" ]]; then
+        if [[ ! "$ROTATE_TZ" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] \
+            || [[ ! -f "/usr/share/zoneinfo/${ROTATE_TZ}" ]]; then
+            print_error "无效的时区：'${ROTATE_TZ}'（/usr/share/zoneinfo/${ROTATE_TZ} 不存在；请检查拼写，或先安装 tzdata）"
+            exit 1
+        fi
+    fi
 }
 
 # random: 每次轮换现场随机生成一份新 scheme
@@ -332,11 +367,15 @@ prompt_padding_mode() {
 
 write_config() {
     mkdir -p "$CONF_DIR"
+    # 服务以 nobody 运行，需要能进入目录读取 padding.txt；调用方 umask 可能是 077
+    chmod 755 "$CONF_DIR"
     umask 077
     cat > "$CONF_FILE" <<EOF
 LISTEN_PORT=${LISTEN_PORT}
 PASSWORD=${PASSWORD}
 PADDING_MODE=${PADDING_MODE}
+ROTATE_TIMES="${ROTATE_TIMES}"
+ROTATE_TZ="${ROTATE_TZ}"
 EOF
     chmod 600 "$CONF_FILE"
     umask 022
@@ -368,6 +407,8 @@ EnvironmentFile=${CONF_FILE}
 ExecStart=${BIN_PATH} -l :\${LISTEN_PORT} -p \${PASSWORD} -padding-scheme ${PADDING_FILE}
 ${reload_line}
 Restart=on-failure
+# systemd 把 SIGHUP 退出视为正常退出，Restart=on-failure 不会拉起；这里强制重启
+RestartForceExitStatus=SIGHUP
 RestartSec=3
 LimitNOFILE=1048576
 ${sec_block}
@@ -405,11 +446,26 @@ BIN_PATH="/usr/local/bin/anytls-server"
 # 保证一个 padding 分片在线路上就是一个 TCP 包，scheme 才真正决定包长
 MAX_RECORD=1400
 
+# 服务启动后至少运行这么多秒才发送 SIGHUP：进程注册信号处理器之前收到 SIGHUP 会直接退出
+SETTLE_SECONDS=3
+
 log() { echo "[anytls-padding] $*" >&2; }
 
 read_conf() {
-    [[ -f "$CONF_FILE" ]] || return 0
+    [[ -r "$CONF_FILE" ]] || return 0
     grep -m1 "^$1=" "$CONF_FILE" | cut -d= -f2-
+}
+
+# 串行化 rotate / pool，避免定时任务与手动执行同时写文件或重复推进池
+acquire_lock() {
+    local dir="/run/lock"
+    if ! command -v flock >/dev/null 2>&1; then
+        log "未找到 flock，跳过加锁"
+        return 0
+    fi
+    [[ -d "$dir" && -w "$dir" ]] || dir="$CONF_DIR"
+    exec 9>"$dir/anytls-padding.lock" || return 1
+    flock -w 60 9 || { log "等待轮换锁超时（另一个轮换仍在进行）"; return 1; }
 }
 
 # 闭区间 [lo, hi] 内的随机整数（/dev/urandom，偏差可忽略）
@@ -469,11 +525,14 @@ gen_scheme() {
 }
 
 # 严格校验。anytls-go / sing-anytls 的解析器都很宽松：写错的行会被静默跳过，
-# 所以在这里拦住所有“能加载但不是你想要的”情况
+# 所以在这里拦住所有“能加载但不是你想要的”情况。
+# 数字一律按十进制处理（与 Go strconv.Atoi 一致），并拒绝前导零。
 validate_scheme() {
-    local file="$1" size stop="" line key val item lo hi errs=0
+    local file="$1" size stop="" line key val item prev lo hi errs=0
+    local -a items
     local -A seen=()
 
+    [[ -f "$file" ]] || { log "不是普通文件：$file"; return 1; }
     [[ -s "$file" ]] || { log "文件为空：$file"; return 1; }
     size=$(wc -c < "$file")
     (( size <= 65535 )) || { log "scheme 超过 65535 字节，无法放进一个帧下发"; return 1; }
@@ -492,41 +551,54 @@ validate_scheme() {
         fi
         seen[$key]=1
         if [[ "$key" == "stop" ]]; then
-            if [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= 32 )); then
-                stop=$val
+            if [[ "$val" =~ ^[1-9][0-9]*$ ]] && (( 10#$val <= 32 )); then
+                stop=$(( 10#$val ))
             else
-                log "stop 必须是 1~32 的整数：$val"; errs=1
+                log "stop 必须是 1~32 的十进制整数（不能有前导零）：$val"; errs=1
             fi
             continue
+        fi
+        if [[ "$val" == ,* || "$val" == *, || "$val" == *,,* ]]; then
+            log "$key: 存在空分片（首尾逗号或连续逗号）：$val"; errs=1; continue
         fi
         IFS=',' read -ra items <<< "$val"
         if [[ "$key" == "0" && ( ${#items[@]} -ne 1 || "${items[0]}" == "c" ) ]]; then
             log "0 (认证包) 只能是单一范围：$val"; errs=1; continue
         fi
         [[ "${items[0]}" == "c" ]] && { log "$key: 不能以 c 开头"; errs=1; }
+        [[ "${items[-1]}" == "c" ]] && { log "$key: 不能以 c 结尾"; errs=1; }
+        prev=""
         for item in "${items[@]}"; do
-            [[ "$item" == "c" ]] && continue
-            if [[ ! "$item" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            if [[ "$item" == "c" ]]; then
+                [[ "$prev" == "c" ]] && { log "$key: 不能出现连续的 c"; errs=1; }
+                prev="c"
+                continue
+            fi
+            prev="$item"
+            if [[ ! "$item" =~ ^(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$ ]]; then
                 log "$key: 非法分片 '$item'"; errs=1; continue
             fi
-            lo=$((10#${BASH_REMATCH[1]})); hi=$((10#${BASH_REMATCH[2]}))
+            lo=$(( 10#${BASH_REMATCH[1]} )); hi=$(( 10#${BASH_REMATCH[2]} ))
             if (( lo < 1 || hi < lo || hi > 16384 )); then
                 log "$key: 范围需满足 1 <= lo <= hi <= 16384：$item"; errs=1
-            elif (( hi > MAX_RECORD )); then
+                continue
+            fi
+            if (( hi > MAX_RECORD )); then
                 log "$key: 警告 $item 超过 ${MAX_RECORD}，会被 TCP 拆成多个包"
-            elif (( lo == hi )); then
+            fi
+            if (( lo == hi )); then
                 log "$key: 警告 $item 是固定长度，容易形成特征"
             fi
         done
     done < "$file"
 
     if [[ -z "$stop" ]]; then
-        log "缺少 stop"; return 1
+        log "缺少 stop 或 stop 非法"; return 1
     fi
     [[ -n "${seen[0]:-}" ]] || { log "缺少 0 (认证包 padding)"; errs=1; }
     for key in "${!seen[@]}"; do
         [[ "$key" == "stop" ]] && continue
-        if (( key >= stop )); then
+        if (( 10#$key >= stop )); then
             log "键 $key >= stop($stop)，不会生效"; errs=1
         fi
     done
@@ -535,27 +607,48 @@ validate_scheme() {
 
 md5_of() { md5sum "$1" | cut -d' ' -f1; }
 
+pool_files() {
+    local -a files
+    shopt -s nullglob
+    files=("$POOL_DIR"/scheme-*.txt)
+    shopt -u nullglob
+    (( ${#files[@]} )) && printf '%s\n' "${files[@]}"
+}
+
+# 先在临时目录生成并校验全部 N 份，全部通过后再替换旧池
 regen_pool() {
-    local n="${1:-5}" i tmp
-    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 2 && n <= 20 )) || { log "池大小需为 2~20"; return 1; }
-    mkdir -p "$POOL_DIR"
-    rm -f "$POOL_DIR"/scheme-*.txt
+    local n="${1:-5}" i tmpdir f
+    if ! [[ "$n" =~ ^[1-9][0-9]*$ ]] || (( 10#$n < 2 || 10#$n > 20 )); then
+        log "池大小需为 2~20 的十进制整数"; return 1
+    fi
+    n=$(( 10#$n ))
+    mkdir -p "$POOL_DIR" && chmod 755 "$POOL_DIR"
+    tmpdir=$(mktemp -d "$CONF_DIR/.pool.XXXXXX") || return 1
+
     for (( i = 1; i <= n; i++ )); do
-        tmp="$POOL_DIR/scheme-${i}.txt"
-        gen_scheme > "$tmp"
-        validate_scheme "$tmp" || { log "生成的 scheme 校验失败：$tmp"; return 1; }
-        chmod 644 "$tmp"
+        # 两位补零，保证 glob 的字典序与数字顺序一致
+        f="$tmpdir/scheme-$(printf '%02d' "$i").txt"
+        gen_scheme > "$f"
+        if ! validate_scheme "$f"; then
+            log "生成的 scheme 校验失败，保留旧池"
+            rm -rf "$tmpdir"
+            return 1
+        fi
+        chmod 644 "$f"
     done
+
+    rm -f "$POOL_DIR"/scheme-*.txt
+    mv "$tmpdir"/scheme-*.txt "$POOL_DIR"/
+    rm -rf "$tmpdir"
     log "已生成 $n 份 scheme 到 $POOL_DIR"
 }
 
 # 池模式：按文件名顺序轮到当前 scheme 的下一份
 next_from_pool() {
-    local cur_md5="" files=() i
+    local cur_md5="" i
+    local -a files
     [[ -f "$PADDING_FILE" ]] && cur_md5=$(md5_of "$PADDING_FILE")
-    shopt -s nullglob
-    files=("$POOL_DIR"/scheme-*.txt)
-    shopt -u nullglob
+    mapfile -t files < <(pool_files)
     (( ${#files[@]} >= 2 )) || { log "池中少于 2 份 scheme，请先执行：anytls-padding pool"; return 1; }
     for (( i = 0; i < ${#files[@]}; i++ )); do
         if [[ "$(md5_of "${files[$i]}")" == "$cur_md5" ]]; then
@@ -570,6 +663,26 @@ next_from_pool() {
 # 原版收到 SIGHUP 会直接退出，因此原版只能 restart
 binary_supports_reload() {
     grep -qa 'nothing to reload' "$BIN_PATH" 2>/dev/null
+}
+
+# 等服务进程至少运行 SETTLE_SECONDS 秒再发 SIGHUP。
+# 开机补跑 (Persistent=true) 时 timer 可能与 anytls-server 几乎同时启动，
+# Type=simple 的服务一 exec 就算 active，此时 Go 进程可能还没注册信号处理器
+wait_server_settled() {
+    local pid age try
+    for (( try = 0; try < 10; try++ )); do
+        pid=$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | cut -d= -f2)
+        age=""
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+        fi
+        if ! [[ "$age" =~ ^[0-9]+$ ]]; then
+            sleep "$SETTLE_SECONDS"
+            return 0
+        fi
+        (( age >= SETTLE_SECONDS )) && return 0
+        sleep $(( SETTLE_SECONDS - age ))
+    done
 }
 
 do_rotate() {
@@ -602,6 +715,7 @@ do_rotate() {
         return 0
     fi
     if binary_supports_reload; then
+        wait_server_settled
         systemctl reload "$SERVICE_NAME" && log "已热加载，现有连接不受影响"
     else
         log "警告：当前 anytls-server 不支持热加载，改为 restart（现有连接会断开）"
@@ -610,10 +724,17 @@ do_rotate() {
 }
 
 do_show() {
+    local mode
     if [[ ! -f "$PADDING_FILE" ]]; then
         log "尚未生成 scheme"; return 1
     fi
-    echo "# $PADDING_FILE  md5=$(md5_of "$PADDING_FILE")  mode=$(read_conf PADDING_MODE)"
+    if [[ -r "$CONF_FILE" ]]; then
+        mode=$(read_conf PADDING_MODE)
+        mode="${mode:-random}"
+    else
+        mode="unknown (需要 root 读取 config.env)"
+    fi
+    echo "# $PADDING_FILE  md5=$(md5_of "$PADDING_FILE")  mode=$mode"
     cat "$PADDING_FILE"
     echo
 }
@@ -622,8 +743,8 @@ case "${1:-}" in
     gen)      gen_scheme ;;
     validate) [[ -n "${2:-}" ]] || { log "用法：anytls-padding validate <file>"; exit 1; }
               validate_scheme "$2" && log "OK" ;;
-    pool)     regen_pool "${2:-5}" ;;
-    rotate)   do_rotate ;;
+    pool)     acquire_lock || exit 1; regen_pool "${2:-5}" ;;
+    rotate)   acquire_lock || exit 1; do_rotate ;;
     show)     do_show ;;
     *)        echo "用法: anytls-padding {gen|validate <file>|pool [N]|rotate|show}"; exit 1 ;;
 esac
@@ -633,10 +754,19 @@ PADDING_TOOL_EOF
 
 # 首次安装时生成初始 scheme；重装时保留仍然有效的现有 scheme
 init_padding() {
-    if [[ "$PADDING_MODE" == "pool" ]] && ! compgen -G "$POOL_DIR/scheme-*.txt" >/dev/null; then
-        "$PADDING_TOOL" pool 5 || { print_error "生成 scheme 池失败"; exit 1; }
+    local -a pool=()
+    if [[ "$PADDING_MODE" == "pool" ]]; then
+        shopt -s nullglob
+        pool=("$POOL_DIR"/scheme-*.txt)
+        shopt -u nullglob
+        # 与轮换时的门槛一致：少于 2 份无法轮换
+        if (( ${#pool[@]} < 2 )); then
+            "$PADDING_TOOL" pool 5 || { print_error "生成 scheme 池失败"; exit 1; }
+        fi
+        chmod 755 "$POOL_DIR"
     fi
     if [[ -f "$PADDING_FILE" ]] && "$PADDING_TOOL" validate "$PADDING_FILE" 2>/dev/null; then
+        chmod 644 "$PADDING_FILE"
         print_info "沿用现有 padding scheme"
         return 0
     fi
@@ -647,9 +777,12 @@ init_padding() {
 
 # 生成 OnCalendar 行。systemd 新版本支持在表达式后写时区；
 # 老版本不支持时，把时间换算成服务器本地时区（遇夏令时切换需重新运行安装）
+# ROTATE_TIMES / ROTATE_TZ 已在 resolve_rotate_settings 中校验过
 build_on_calendar() {
+    local -a times
     local t spec local_t
-    for t in $ROTATE_TIMES; do
+    read -ra times <<< "$ROTATE_TIMES"
+    for t in "${times[@]}"; do
         spec="*-*-* ${t}:00 ${ROTATE_TZ}"
         if systemd-analyze calendar "$spec" &>/dev/null; then
             echo "OnCalendar=${spec}"
@@ -657,15 +790,15 @@ build_on_calendar() {
             print_warn "systemd 不支持时区写法，已换算为本机时间 ${local_t}（对应 ${ROTATE_TZ} ${t}）"
             echo "OnCalendar=*-*-* ${local_t}:00"
         else
-            print_warn "无法换算时区，按本机时间 ${t} 执行"
-            echo "OnCalendar=*-*-* ${t}:00"
+            print_error "无法把 ${ROTATE_TZ} ${t} 换算为本机时间"
+            return 1
         fi
     done
 }
 
 write_rotate_timer() {
     local calendars
-    calendars=$(build_on_calendar)
+    calendars=$(build_on_calendar) || exit 1
 
     cat > "$ROTATE_SERVICE_FILE" <<EOF
 [Unit]
@@ -689,7 +822,9 @@ Persistent=true
 WantedBy=timers.target
 EOF
     systemctl daemon-reload
-    if systemctl enable --now "${ROTATE_UNIT}.timer" >/dev/null 2>&1; then
+    # restart 而不是 enable --now：重装时已运行的 timer 也会立即采用新时间表
+    if systemctl enable "${ROTATE_UNIT}.timer" >/dev/null 2>&1 \
+        && systemctl restart "${ROTATE_UNIT}.timer" >/dev/null 2>&1; then
         print_success "padding 轮换定时器已启用 (${ROTATE_TIMES} ${ROTATE_TZ})"
     else
         print_warn "padding 轮换定时器启用失败，请检查：systemctl status ${ROTATE_UNIT}.timer"
@@ -704,7 +839,11 @@ show_padding() {
     else
         print_warn "anytls-server 为上游原版：轮换时会 restart，现有连接会断开"
     fi
-    systemctl list-timers "${ROTATE_UNIT}.timer" --no-pager 2>/dev/null | head -n 2
+    if systemctl is-active --quiet "${ROTATE_UNIT}.timer"; then
+        systemctl list-timers --all "${ROTATE_UNIT}.timer" --no-pager 2>/dev/null | head -n 2
+    else
+        print_warn "轮换定时器 ${ROTATE_UNIT}.timer 未运行，请检查：systemctl status ${ROTATE_UNIT}.timer"
+    fi
 }
 
 open_firewall() {
@@ -815,8 +954,11 @@ do_uninstall() {
         exit 0
     fi
     systemctl disable --now "${ROTATE_UNIT}.timer" >/dev/null 2>&1
+    systemctl stop "${ROTATE_UNIT}.service" >/dev/null 2>&1 || true
     systemctl disable --now "$SERVICE_NAME" >/dev/null 2>&1
     rm -f "$SERVICE_FILE" "$BIN_PATH" "$ROTATE_SERVICE_FILE" "$ROTATE_TIMER_FILE" "$PADDING_TOOL"
+    # Persistent=true 的时间戳，不删的话日后重装会立即补跑一次
+    rm -f "/var/lib/systemd/timers/stamp-${ROTATE_UNIT}.timer"
     rm -rf "$CONF_DIR"
     systemctl daemon-reload
     print_success "已卸载"
@@ -827,8 +969,10 @@ case "${1:-install}" in
     info)      check_root; show_info ;;
     status)    systemctl status "$SERVICE_NAME" --no-pager ;;
     log)       shift; journalctl -u "$SERVICE_NAME" -u "$ROTATE_UNIT" --no-pager "${@:--n50}" ;;
-    padding)   show_padding ;;
-    rotate)    check_root; "$PADDING_TOOL" rotate ;;
+    padding)   check_root; show_padding ;;
+    rotate)    check_root
+               [[ -x "$PADDING_TOOL" ]] || { print_error "未安装 padding 工具，请先执行安装"; exit 1; }
+               "$PADDING_TOOL" rotate ;;
     uninstall) do_uninstall ;;
     *)         echo "用法: bash $0 {install|info|status|log|padding|rotate|uninstall}"; exit 1 ;;
 esac

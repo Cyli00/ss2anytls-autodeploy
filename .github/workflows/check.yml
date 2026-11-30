@@ -1,0 +1,42 @@
+# 轻量检查：内嵌工具与 anytls-padding.sh 一致、脚本语法与 shellcheck、补丁能应用到锁定的上游 commit
+name: Check
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Embedded anytls-padding matches anytls-padding.sh
+        run: |
+          sed -n "/<<'PADDING_TOOL_EOF'\$/,/^PADDING_TOOL_EOF\$/p" anytls-exit.sh | sed '1d;$d' > /tmp/embedded.sh
+          diff -u anytls-padding.sh /tmp/embedded.sh
+
+      - name: Syntax and shellcheck
+        run: |
+          bash -n anytls-exit.sh
+          bash -n anytls-padding.sh
+          shellcheck -S warning anytls-exit.sh anytls-padding.sh
+
+      - name: Generated schemes pass validation
+        run: |
+          for i in $(seq 1 50); do
+            bash anytls-padding.sh gen > /tmp/s.txt
+            bash anytls-padding.sh validate /tmp/s.txt
+          done
+
+      - name: Patch applies to pinned upstream commit
+        run: |
+          sha=$(awk '/ANYTLS_SHA:/ {print $2; exit}' .github/workflows/build-anytls-reload.yml)
+          git init -q /tmp/upstream
+          git -C /tmp/upstream fetch -q --depth 1 https://github.com/anytls/anytls-go.git "$sha"
+          git -C /tmp/upstream checkout -q FETCH_HEAD
+          git -C /tmp/upstream apply --check "$PWD/patches/anytls-go-sighup-reload.patch"

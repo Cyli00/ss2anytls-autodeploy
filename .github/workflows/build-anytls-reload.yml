@@ -1,5 +1,5 @@
 # 构建带 SIGHUP 热加载补丁的 anytls-server，发布到本仓库 Release，
-# 供 anytls-exit.sh 下载。升级上游版本时：修改 ANYTLS_REF，
+# 供 anytls-exit.sh 下载。升级上游版本时：同时修改 ANYTLS_REF 与 ANYTLS_SHA，
 # 并同步修改 anytls-exit.sh 中的 PATCHED_RELEASE_TAG。
 name: Build anytls-server (reload patch)
 
@@ -14,8 +14,15 @@ on:
 permissions:
   contents: write
 
+# 同一时间只允许一个构建/发布，避免两个运行交替覆盖 Release 资产
+concurrency:
+  group: build-anytls-reload
+  cancel-in-progress: false
+
 env:
   ANYTLS_REF: v0.0.13
+  # v0.0.13 对应的上游 commit；tag 可被重打，按 SHA 检出并校验
+  ANYTLS_SHA: 9666872946857b50a74fdb692896d77b53773cb2
 
 jobs:
   build:
@@ -23,12 +30,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Checkout upstream anytls-go
+      - name: Checkout upstream anytls-go (pinned SHA)
         uses: actions/checkout@v4
         with:
           repository: anytls/anytls-go
-          ref: ${{ env.ANYTLS_REF }}
+          ref: ${{ env.ANYTLS_SHA }}
           path: upstream
+
+      - name: Verify upstream commit
+        working-directory: upstream
+        run: |
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$ANYTLS_SHA" ]; then
+            echo "::error::upstream HEAD $actual != pinned $ANYTLS_SHA"
+            exit 1
+          fi
 
       - name: Apply patch
         working-directory: upstream
@@ -44,23 +60,44 @@ jobs:
         run: |
           mkdir -p ../dist
           for arch in amd64 arm64; do
+            out="../dist/anytls-server-linux-$arch"
             CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
-              go build -trimpath -ldflags "-s -w" -o "../dist/anytls-server-linux-$arch" ./cmd/server
+              go build -trimpath -ldflags "-s -w" -o "$out" ./cmd/server
+            # 安装脚本靠这个字符串判断二进制是否支持热加载
+            if ! grep -qa 'nothing to reload' "$out"; then
+              echo "::error::$out is missing the reload marker"
+              exit 1
+            fi
           done
           cd ../dist
-          # 安装脚本靠这个字符串判断二进制是否支持热加载
-          grep -qa 'nothing to reload' anytls-server-linux-amd64
           sha256sum anytls-server-linux-* > sha256sums.txt
           cat sha256sums.txt
 
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anytls-server-reload
+          path: dist/
+
+      # 只有 main 分支发布正式 Release；其他分支手动运行只产出 artifact
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="anytls-go-${ANYTLS_REF}-reload"
-          notes="anytls-go ${ANYTLS_REF} + patches/anytls-go-sighup-reload.patch (SIGHUP 热加载 padding scheme)"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
-          else
+          notes="anytls-go ${ANYTLS_REF} (${ANYTLS_SHA}) + patches/anytls-go-sighup-reload.patch (SIGHUP 热加载 padding scheme)"
+          if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" dist/* --title "$tag" --notes "$notes"
+            exit 0
           fi
+          # 已有 Release：内容相同就不动，避免无谓覆盖
+          if gh release download "$tag" -p sha256sums.txt -O old-sums.txt 2>/dev/null \
+            && cmp -s old-sums.txt dist/sha256sums.txt; then
+            echo "Release $tag already up to date"
+            exit 0
+          fi
+          # 先传二进制、最后传校验文件。上传过程中客户端若读到新旧混合的组合，
+          # sha256 校验会失败，安装脚本会安全回退，不会装上错误的二进制
+          gh release upload "$tag" dist/anytls-server-linux-* --clobber
+          gh release upload "$tag" dist/sha256sums.txt --clobber
+          gh release edit "$tag" --notes "$notes"

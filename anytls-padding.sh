@@ -22,11 +22,26 @@ BIN_PATH="/usr/local/bin/anytls-server"
 # 保证一个 padding 分片在线路上就是一个 TCP 包，scheme 才真正决定包长
 MAX_RECORD=1400
 
+# 服务启动后至少运行这么多秒才发送 SIGHUP：进程注册信号处理器之前收到 SIGHUP 会直接退出
+SETTLE_SECONDS=3
+
 log() { echo "[anytls-padding] $*" >&2; }
 
 read_conf() {
-    [[ -f "$CONF_FILE" ]] || return 0
+    [[ -r "$CONF_FILE" ]] || return 0
     grep -m1 "^$1=" "$CONF_FILE" | cut -d= -f2-
+}
+
+# 串行化 rotate / pool，避免定时任务与手动执行同时写文件或重复推进池
+acquire_lock() {
+    local dir="/run/lock"
+    if ! command -v flock >/dev/null 2>&1; then
+        log "未找到 flock，跳过加锁"
+        return 0
+    fi
+    [[ -d "$dir" && -w "$dir" ]] || dir="$CONF_DIR"
+    exec 9>"$dir/anytls-padding.lock" || return 1
+    flock -w 60 9 || { log "等待轮换锁超时（另一个轮换仍在进行）"; return 1; }
 }
 
 # 闭区间 [lo, hi] 内的随机整数（/dev/urandom，偏差可忽略）
@@ -86,11 +101,14 @@ gen_scheme() {
 }
 
 # 严格校验。anytls-go / sing-anytls 的解析器都很宽松：写错的行会被静默跳过，
-# 所以在这里拦住所有“能加载但不是你想要的”情况
+# 所以在这里拦住所有“能加载但不是你想要的”情况。
+# 数字一律按十进制处理（与 Go strconv.Atoi 一致），并拒绝前导零。
 validate_scheme() {
-    local file="$1" size stop="" line key val item lo hi errs=0
+    local file="$1" size stop="" line key val item prev lo hi errs=0
+    local -a items
     local -A seen=()
 
+    [[ -f "$file" ]] || { log "不是普通文件：$file"; return 1; }
     [[ -s "$file" ]] || { log "文件为空：$file"; return 1; }
     size=$(wc -c < "$file")
     (( size <= 65535 )) || { log "scheme 超过 65535 字节，无法放进一个帧下发"; return 1; }
@@ -109,41 +127,54 @@ validate_scheme() {
         fi
         seen[$key]=1
         if [[ "$key" == "stop" ]]; then
-            if [[ "$val" =~ ^[0-9]+$ ]] && (( val >= 1 && val <= 32 )); then
-                stop=$val
+            if [[ "$val" =~ ^[1-9][0-9]*$ ]] && (( 10#$val <= 32 )); then
+                stop=$(( 10#$val ))
             else
-                log "stop 必须是 1~32 的整数：$val"; errs=1
+                log "stop 必须是 1~32 的十进制整数（不能有前导零）：$val"; errs=1
             fi
             continue
+        fi
+        if [[ "$val" == ,* || "$val" == *, || "$val" == *,,* ]]; then
+            log "$key: 存在空分片（首尾逗号或连续逗号）：$val"; errs=1; continue
         fi
         IFS=',' read -ra items <<< "$val"
         if [[ "$key" == "0" && ( ${#items[@]} -ne 1 || "${items[0]}" == "c" ) ]]; then
             log "0 (认证包) 只能是单一范围：$val"; errs=1; continue
         fi
         [[ "${items[0]}" == "c" ]] && { log "$key: 不能以 c 开头"; errs=1; }
+        [[ "${items[-1]}" == "c" ]] && { log "$key: 不能以 c 结尾"; errs=1; }
+        prev=""
         for item in "${items[@]}"; do
-            [[ "$item" == "c" ]] && continue
-            if [[ ! "$item" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            if [[ "$item" == "c" ]]; then
+                [[ "$prev" == "c" ]] && { log "$key: 不能出现连续的 c"; errs=1; }
+                prev="c"
+                continue
+            fi
+            prev="$item"
+            if [[ ! "$item" =~ ^(0|[1-9][0-9]*)-(0|[1-9][0-9]*)$ ]]; then
                 log "$key: 非法分片 '$item'"; errs=1; continue
             fi
-            lo=$((10#${BASH_REMATCH[1]})); hi=$((10#${BASH_REMATCH[2]}))
+            lo=$(( 10#${BASH_REMATCH[1]} )); hi=$(( 10#${BASH_REMATCH[2]} ))
             if (( lo < 1 || hi < lo || hi > 16384 )); then
                 log "$key: 范围需满足 1 <= lo <= hi <= 16384：$item"; errs=1
-            elif (( hi > MAX_RECORD )); then
+                continue
+            fi
+            if (( hi > MAX_RECORD )); then
                 log "$key: 警告 $item 超过 ${MAX_RECORD}，会被 TCP 拆成多个包"
-            elif (( lo == hi )); then
+            fi
+            if (( lo == hi )); then
                 log "$key: 警告 $item 是固定长度，容易形成特征"
             fi
         done
     done < "$file"
 
     if [[ -z "$stop" ]]; then
-        log "缺少 stop"; return 1
+        log "缺少 stop 或 stop 非法"; return 1
     fi
     [[ -n "${seen[0]:-}" ]] || { log "缺少 0 (认证包 padding)"; errs=1; }
     for key in "${!seen[@]}"; do
         [[ "$key" == "stop" ]] && continue
-        if (( key >= stop )); then
+        if (( 10#$key >= stop )); then
             log "键 $key >= stop($stop)，不会生效"; errs=1
         fi
     done
@@ -152,27 +183,48 @@ validate_scheme() {
 
 md5_of() { md5sum "$1" | cut -d' ' -f1; }
 
+pool_files() {
+    local -a files
+    shopt -s nullglob
+    files=("$POOL_DIR"/scheme-*.txt)
+    shopt -u nullglob
+    (( ${#files[@]} )) && printf '%s\n' "${files[@]}"
+}
+
+# 先在临时目录生成并校验全部 N 份，全部通过后再替换旧池
 regen_pool() {
-    local n="${1:-5}" i tmp
-    [[ "$n" =~ ^[0-9]+$ ]] && (( n >= 2 && n <= 20 )) || { log "池大小需为 2~20"; return 1; }
-    mkdir -p "$POOL_DIR"
-    rm -f "$POOL_DIR"/scheme-*.txt
+    local n="${1:-5}" i tmpdir f
+    if ! [[ "$n" =~ ^[1-9][0-9]*$ ]] || (( 10#$n < 2 || 10#$n > 20 )); then
+        log "池大小需为 2~20 的十进制整数"; return 1
+    fi
+    n=$(( 10#$n ))
+    mkdir -p "$POOL_DIR" && chmod 755 "$POOL_DIR"
+    tmpdir=$(mktemp -d "$CONF_DIR/.pool.XXXXXX") || return 1
+
     for (( i = 1; i <= n; i++ )); do
-        tmp="$POOL_DIR/scheme-${i}.txt"
-        gen_scheme > "$tmp"
-        validate_scheme "$tmp" || { log "生成的 scheme 校验失败：$tmp"; return 1; }
-        chmod 644 "$tmp"
+        # 两位补零，保证 glob 的字典序与数字顺序一致
+        f="$tmpdir/scheme-$(printf '%02d' "$i").txt"
+        gen_scheme > "$f"
+        if ! validate_scheme "$f"; then
+            log "生成的 scheme 校验失败，保留旧池"
+            rm -rf "$tmpdir"
+            return 1
+        fi
+        chmod 644 "$f"
     done
+
+    rm -f "$POOL_DIR"/scheme-*.txt
+    mv "$tmpdir"/scheme-*.txt "$POOL_DIR"/
+    rm -rf "$tmpdir"
     log "已生成 $n 份 scheme 到 $POOL_DIR"
 }
 
 # 池模式：按文件名顺序轮到当前 scheme 的下一份
 next_from_pool() {
-    local cur_md5="" files=() i
+    local cur_md5="" i
+    local -a files
     [[ -f "$PADDING_FILE" ]] && cur_md5=$(md5_of "$PADDING_FILE")
-    shopt -s nullglob
-    files=("$POOL_DIR"/scheme-*.txt)
-    shopt -u nullglob
+    mapfile -t files < <(pool_files)
     (( ${#files[@]} >= 2 )) || { log "池中少于 2 份 scheme，请先执行：anytls-padding pool"; return 1; }
     for (( i = 0; i < ${#files[@]}; i++ )); do
         if [[ "$(md5_of "${files[$i]}")" == "$cur_md5" ]]; then
@@ -187,6 +239,26 @@ next_from_pool() {
 # 原版收到 SIGHUP 会直接退出，因此原版只能 restart
 binary_supports_reload() {
     grep -qa 'nothing to reload' "$BIN_PATH" 2>/dev/null
+}
+
+# 等服务进程至少运行 SETTLE_SECONDS 秒再发 SIGHUP。
+# 开机补跑 (Persistent=true) 时 timer 可能与 anytls-server 几乎同时启动，
+# Type=simple 的服务一 exec 就算 active，此时 Go 进程可能还没注册信号处理器
+wait_server_settled() {
+    local pid age try
+    for (( try = 0; try < 10; try++ )); do
+        pid=$(systemctl show -p MainPID "$SERVICE_NAME" 2>/dev/null | cut -d= -f2)
+        age=""
+        if [[ "$pid" =~ ^[1-9][0-9]*$ ]]; then
+            age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d '[:space:]')
+        fi
+        if ! [[ "$age" =~ ^[0-9]+$ ]]; then
+            sleep "$SETTLE_SECONDS"
+            return 0
+        fi
+        (( age >= SETTLE_SECONDS )) && return 0
+        sleep $(( SETTLE_SECONDS - age ))
+    done
 }
 
 do_rotate() {
@@ -219,6 +291,7 @@ do_rotate() {
         return 0
     fi
     if binary_supports_reload; then
+        wait_server_settled
         systemctl reload "$SERVICE_NAME" && log "已热加载，现有连接不受影响"
     else
         log "警告：当前 anytls-server 不支持热加载，改为 restart（现有连接会断开）"
@@ -227,10 +300,17 @@ do_rotate() {
 }
 
 do_show() {
+    local mode
     if [[ ! -f "$PADDING_FILE" ]]; then
         log "尚未生成 scheme"; return 1
     fi
-    echo "# $PADDING_FILE  md5=$(md5_of "$PADDING_FILE")  mode=$(read_conf PADDING_MODE)"
+    if [[ -r "$CONF_FILE" ]]; then
+        mode=$(read_conf PADDING_MODE)
+        mode="${mode:-random}"
+    else
+        mode="unknown (需要 root 读取 config.env)"
+    fi
+    echo "# $PADDING_FILE  md5=$(md5_of "$PADDING_FILE")  mode=$mode"
     cat "$PADDING_FILE"
     echo
 }
@@ -239,8 +319,8 @@ case "${1:-}" in
     gen)      gen_scheme ;;
     validate) [[ -n "${2:-}" ]] || { log "用法：anytls-padding validate <file>"; exit 1; }
               validate_scheme "$2" && log "OK" ;;
-    pool)     regen_pool "${2:-5}" ;;
-    rotate)   do_rotate ;;
+    pool)     acquire_lock || exit 1; regen_pool "${2:-5}" ;;
+    rotate)   acquire_lock || exit 1; do_rotate ;;
     show)     do_show ;;
     *)        echo "用法: anytls-padding {gen|validate <file>|pool [N]|rotate|show}"; exit 1 ;;
 esac
