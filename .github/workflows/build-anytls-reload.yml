@@ -1,0 +1,66 @@
+# 构建带 SIGHUP 热加载补丁的 anytls-server，发布到本仓库 Release，
+# 供 anytls-exit.sh 下载。升级上游版本时：修改 ANYTLS_REF，
+# 并同步修改 anytls-exit.sh 中的 PATCHED_RELEASE_TAG。
+name: Build anytls-server (reload patch)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - patches/anytls-go-sighup-reload.patch
+      - .github/workflows/build-anytls-reload.yml
+
+permissions:
+  contents: write
+
+env:
+  ANYTLS_REF: v0.0.13
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout upstream anytls-go
+        uses: actions/checkout@v4
+        with:
+          repository: anytls/anytls-go
+          ref: ${{ env.ANYTLS_REF }}
+          path: upstream
+
+      - name: Apply patch
+        working-directory: upstream
+        run: git apply --verbose ../patches/anytls-go-sighup-reload.patch
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: upstream/go.mod
+          cache-dependency-path: upstream/go.sum
+
+      - name: Build
+        working-directory: upstream
+        run: |
+          mkdir -p ../dist
+          for arch in amd64 arm64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
+              go build -trimpath -ldflags "-s -w" -o "../dist/anytls-server-linux-$arch" ./cmd/server
+          done
+          cd ../dist
+          # 安装脚本靠这个字符串判断二进制是否支持热加载
+          grep -qa 'nothing to reload' anytls-server-linux-amd64
+          sha256sum anytls-server-linux-* > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="anytls-go-${ANYTLS_REF}-reload"
+          notes="anytls-go ${ANYTLS_REF} + patches/anytls-go-sighup-reload.patch (SIGHUP 热加载 padding scheme)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* --title "$tag" --notes "$notes"
+          fi

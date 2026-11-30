@@ -1,9 +1,24 @@
 # ss2anytls-autodeploy
 
-通过 sing-box 内核，一键在公网服务器 B（中转）和服务器 C（出口）之间部署 ss-anytls 隧道。
-Autodeploy ss-anytls tunnel between server B (relay) &amp; C (exit) with sing-box core.
+一键在公网服务器 B（中转）和服务器 C（出口）之间部署 SS → AnyTLS 隧道。
+Autodeploy ss-anytls tunnel between server B (relay) &amp; C (exit).
 
-## 一键脚本
+```
+用户 ──SS-2022──▶ B (中转, sing-box) ──AnyTLS──▶ C (出口) ──▶ 互联网
+```
+
+## 脚本一览
+
+| 脚本 | 部署位置 | 内核 | 说明 |
+| --- | --- | --- | --- |
+| `autodeploy.sh` | B 和 C | sing-box | 主脚本：B 端 SS-2022 入站 + AnyTLS 出站；C 端 AnyTLS 入站 |
+| `anytls-exit.sh` | 仅 C | anytls-go | C 端的另一种选择，**支持 padding scheme 定时轮换且不断连**（systemd，amd64 / arm64） |
+| `autodeploy-reality.sh` | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision |
+| `autodeploy-alpine.sh` | 仅 C | anytls-go | Alpine Linux（OpenRC）ARM64 出口，不含 padding 轮换 |
+
+B 端始终使用 `autodeploy.sh`；C 端可以在 `autodeploy.sh` 的 `[2] C (Exit)` 和 `anytls-exit.sh` 之间任选其一，两者都与 B 端兼容。
+
+## 快速开始
 
 ```bash
 curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/autodeploy.sh
@@ -11,28 +26,118 @@ chmod +x autodeploy.sh
 bash autodeploy.sh
 ```
 
-## 模式说明
+### 模式说明
 
-- **[1] B (Relay)** — 中转服务器：运行 SS-2022 入站，通过 AnyTLS 出站连接到服务器 C
-- **[2] C (Exit)** — 出口服务器：运行 AnyTLS 入站，需要公网 IP
+- **[1] B (Relay)**：中转服务器，运行 SS-2022 入站，通过 AnyTLS 出站连接到服务器 C
+- **[2] C (Exit)**：出口服务器，运行 AnyTLS 入站，需要公网 IP
 
-## 建议流程
+### 建议流程
 
-1. **在服务器 C** 运行脚本 → 选择 `[2] (Exit)`，按提示设置端口和 Tag
+1. **在服务器 C** 运行脚本，选择 `[2] (Exit)`，按提示设置端口和 Tag
+   （如需 padding 轮换，改为运行 `anytls-exit.sh`，见下文）
 2. 复制显示的 IP、Port、Password（以及 AnyTLS URI）
-3. **在服务器 B** 运行脚本 → 选择 `[1] (Relay)`
-4. 粘贴 C 的信息，设置本地端口和节点名称
+3. **在服务器 B** 运行脚本，选择 `[1] (Relay)`
+4. 粘贴 C 的信息，设置本地端口和节点名称（C 使用 `anytls-exit.sh` 时，SNI 留空即可）
 5. 获得 SS URI 链接，分享给用户直接导入客户端
 
-## 输出说明
+### 输出说明
 
 - **C 端（Exit）**：输出 AnyTLS URI（`anytls://`），可直接导入支持 sing-box URI 的客户端
 - **B 端（Relay）**：输出 Shadowsocks URI（`ss://`），用户可直接导入客户端使用
 
-## 功能特性
+### 功能特性
 
-- 支持多次运行添加多个入站/路由
+- 支持多次运行，添加多个入站/路由
 - 自签 TLS 证书，无需域名
 - 可选 SNI Server Name 配置
 - 自动检测端口和 Tag 冲突，支持覆盖
-- URI 一键导入链接输出
+- 输出 URI 一键导入链接
+
+## 出口端 padding scheme 定时轮换（anytls-exit.sh）
+
+AnyTLS 用 padding scheme 控制每个会话开头若干个包的长度，以掩盖"TLS 套 TLS"的特征。上游默认的 scheme 是公开的，而且含有定长包（例如认证包恒为 64 字节）。`anytls-exit.sh` 默认每天 **06:00 和 15:00（北京时间）** 自动更换一次。
+
+```bash
+curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/anytls-exit.sh
+bash anytls-exit.sh            # 安装 / 重装（保留端口、密码和当前 scheme）
+```
+
+### 工作原理
+
+- **只需要更新服务端。** 客户端每次新建会话都会上报自己当前 scheme 的 md5，服务端发现不一致，就通过 `cmdUpdatePaddingScheme` 下发新方案，之后的新会话都会使用它。B 端 sing-box 不需要任何改动。
+- **轮换不断连。** 安装的是本仓库 CI 构建的 anytls-go（上游 v0.0.13 + [`patches/anytls-go-sighup-reload.patch`](patches/anytls-go-sighup-reload.patch)），收到 SIGHUP 时热加载 scheme 文件，已建立的连接不受影响。相比之下，sing-box 的 reload 会关闭并重建整个实例，所有连接都会断开。
+- **出错不生效。** 每份新 scheme 都先经过严格校验，不合格就保留当前 scheme；之后才写入文件并热加载。
+
+### 管理命令
+
+```bash
+bash anytls-exit.sh padding    # 查看当前 scheme、md5、是否支持热加载、下次轮换时间
+bash anytls-exit.sh rotate     # 立即轮换一次
+bash anytls-exit.sh log        # 服务与轮换日志
+bash anytls-exit.sh info       # 连接信息 / URI
+bash anytls-exit.sh status
+bash anytls-exit.sh uninstall
+
+anytls-padding gen             # 生成一份随机 scheme 打印出来（不应用）
+anytls-padding validate FILE   # 校验 scheme 文件
+anytls-padding pool [N]        # 重新生成 N 份固定 scheme（pool 模式用）
+```
+
+### 轮换模式
+
+安装时选择，保存在 `/etc/anytls/config.env` 的 `PADDING_MODE` 中：
+
+- `random`（默认）：每次轮换时现场随机生成一份新 scheme。
+- `pool`：安装时在服务器本机随机生成 5 份固定 scheme，按顺序轮流使用。可以手动编辑或删除 `/etc/anytls/padding-pool/` 中的文件，也可以用 `anytls-padding pool` 重新生成。
+
+固定 scheme 不放在仓库里：仓库是公开的，写进去就等于公开了特征。
+
+### 自定义轮换时间
+
+```bash
+ROTATE_TIMES="06:00 15:00" ROTATE_TZ=Asia/Shanghai bash anytls-exit.sh
+```
+
+时区写进 systemd timer（`OnCalendar=... Asia/Shanghai`）。老版本 systemd 不支持时区写法时，会自动换算成服务器本地时间；遇到夏令时切换，需要重新运行安装。
+
+### scheme 格式与随机生成规则
+
+```
+stop=8                             # 只处理第 0 ~ 7 个包
+0=86-191                           # 认证包 padding 长度，只能是单一范围
+1=152-304                          # 每片 "lo-hi" 表示在范围内随机取长度
+2=299-525,c,732-1077,c,475-740     # c：如果数据已经发完，就不再发送后面的填充片
+3=111-209,446-632
+...
+```
+
+随机生成时遵守以下约束（详见 [`anytls-padding.sh`](anytls-padding.sh) 中的注释）：
+
+- `stop` 取 6 ~ 10；不使用定长（`lo == hi`），包括认证包
+- 每片不超过 1400 字节：加上 TLS 开销后仍能装进一个 TCP 包，包长才真正由 scheme 决定
+- pkt1（settings + 目标地址，实测约 115 ~ 170 字节）取 120 ~ 610
+- pkt2（用户的第一个数据包，通常是内层 TLS ClientHello，带后量子密钥交换时约 2KB）切成 4 ~ 6 片，各片最小值之和 ≥ 2000
+
+校验会拒绝：缺少 `stop` 或 `0`、键 ≥ `stop`、重复的键、非法分片、Windows 换行（CRLF，会导致 `stop` 解析失败）。上游的两个解析器（anytls-go / sing-anytls）都会静默跳过写错的行，所以这一步必须在本地做。
+
+### 服务器上的文件
+
+| 路径 | 说明 |
+| --- | --- |
+| `/etc/anytls/config.env` | 端口、密码、`PADDING_MODE` |
+| `/etc/anytls/padding.txt` | 当前生效的 scheme（`padding.prev.txt` 为上一份） |
+| `/etc/anytls/padding-pool/` | pool 模式的固定 scheme |
+| `/usr/local/bin/anytls-padding` | 生成 / 校验 / 轮换工具 |
+| `anytls-padding-rotate.timer` / `.service` | 定时轮换 |
+
+### 注意事项
+
+- 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建，发布在本仓库 Release `anytls-go-v0.0.13-reload`，安装时会校验 sha256。下载失败或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
+- 上游原版收到 SIGHUP 会直接退出，systemd 也不会自动拉起，所以只有补丁版的服务才配置了 `ExecReload`。
+- B 端 sing-box 重启后，第一个会话仍使用默认 scheme，被服务端纠正后才会更新。这是协议本身的设计。
+
+### 升级 anytls-go 版本
+
+1. 修改 workflow 中的 `ANYTLS_REF`，确认补丁仍能应用（`git apply --check`）
+2. 同步修改 `anytls-exit.sh` 中的 `PATCHED_RELEASE_TAG`
+3. 推送到 main，CI 会自动构建并发布新的 Release
