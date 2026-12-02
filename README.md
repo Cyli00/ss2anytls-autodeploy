@@ -15,6 +15,7 @@ Autodeploy ss-anytls tunnel between server B (relay) &amp; C (exit).
 | `anytls-exit.sh` | 仅 C | anytls-go | C 端的另一种选择，**支持 padding scheme 定时轮换且不断连**（systemd，amd64 / arm64） |
 | `autodeploy-reality.sh` | B 和 C | sing-box | 变体：B → C 之间改用 VLESS + Reality + Vision |
 | `autodeploy-alpine.sh` | 仅 C | anytls-go | Alpine Linux（OpenRC）ARM64 出口，不含 padding 轮换 |
+| `ss2022-exit.sh` | 仅 C | shadowsocks-rust | C 端改用 SS-2022 出口，**不依赖 sing-box**，自动安装 shadowsocks-rust 最新正式版（systemd，amd64 / arm64） |
 
 B 端始终使用 `autodeploy.sh`；C 端可以在 `autodeploy.sh` 的 `[2] C (Exit)` 和 `anytls-exit.sh` 之间任选其一，两者都与 B 端兼容。
 
@@ -52,6 +53,51 @@ bash autodeploy.sh
 - 可选 SNI Server Name 配置
 - 自动检测端口和 Tag 冲突，支持覆盖
 - 输出 URI 一键导入链接
+
+## SS-2022 出口端（ss2022-exit.sh）
+
+在 C 端用 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 的 `ssserver` 提供 SS-2022 入站，B → C 之间走 SS-2022 而不是 AnyTLS。
+
+```
+用户 ──SS-2022──▶ B (中转, sing-box) ──SS-2022──▶ C (出口, ssserver) ──▶ 互联网
+```
+
+```bash
+curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/ss2022-exit.sh
+bash ss2022-exit.sh            # 安装 / 重装（保留端口、加密方式和密钥）
+```
+
+- **版本**：每次安装都通过 GitHub 查询 shadowsocks-rust 最新正式版（API 限流时改从 `releases/latest` 的跳转地址解析，都失败时回退到脚本内置版本）。下载的是静态链接的 musl 构建，不受系统 glibc 版本影响，并用 release 自带的 `.sha256` 校验。指定版本：`SS_VERSION=v1.24.0 bash ss2022-exit.sh`。
+- **加密方式**：`2022-blake3-aes-128-gcm`（默认，与 B 端一致）、`2022-blake3-aes-256-gcm`、`2022-blake3-chacha20-poly1305`。密钥按加密方式随机生成（16 / 32 字节 base64）；手动输入时会校验 base64 格式和解码后的长度。
+- **TCP + UDP**：以 `tcp_and_udp` 模式监听，防火墙（ufw / firewalld）同时放行两种协议。有 IPv6 时监听 `::`（同时接受 IPv4），否则监听 `0.0.0.0`。
+- **权限**：以专用系统用户 `ss-rust` 运行，只保留 `CAP_NET_BIND_SERVICE`；容器类 VPS 上受限模式启动失败时，自动改用 root 模式。
+- **输出**：IP / 端口 / 加密方式 / 密钥、SIP002 格式的 `ss://` 链接，以及可直接粘到 B 端 sing-box `outbounds` 里的 `shadowsocks` 出站片段。
+
+> `autodeploy.sh` 的 B 端模式目前只会生成 AnyTLS 出站。C 端使用本脚本时，需要把输出的 sing-box 出站片段手动加入 B 端 `/etc/sing-box/config.json` 的 `outbounds`，并在 `route.rules` 中把对应入站指向它。
+
+无人值守安装（所有变量都可选，未指定的会询问）：
+
+```bash
+PORT=8388 METHOD=2022-blake3-aes-128-gcm PASSWORD="$(head -c 16 /dev/urandom | base64)" bash ss2022-exit.sh
+```
+
+管理命令：
+
+```bash
+bash ss2022-exit.sh info       # 连接信息 / URI / sing-box 片段
+bash ss2022-exit.sh update     # 升级 ssserver 到最新正式版（保留配置，已是最新则不重启；FORCE=1 强制重装）
+bash ss2022-exit.sh version    # 当前 ssserver 版本
+bash ss2022-exit.sh status
+bash ss2022-exit.sh log
+bash ss2022-exit.sh uninstall
+```
+
+| 路径 | 说明 |
+| --- | --- |
+| `/usr/local/bin/ssserver` | shadowsocks-rust 服务端 |
+| `/etc/ss2022-exit/config.env` | 端口、加密方式、密钥（root，权限 600） |
+| `/etc/ss2022-exit/config.json` | ssserver 配置（root:ss-rust，权限 640） |
+| `ss2022-exit.service` | systemd 服务 |
 
 ## 出口端 padding scheme 定时轮换（anytls-exit.sh）
 
