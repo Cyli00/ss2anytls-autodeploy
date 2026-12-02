@@ -1,4 +1,4 @@
-# 轻量检查：内嵌工具与 anytls-padding.sh 一致、脚本语法与 shellcheck、补丁能应用到锁定的上游 commit
+# 轻量检查：内嵌工具与 anytls-padding.sh 一致、脚本语法与 shellcheck（含 ss2022-exit.sh）、补丁能应用到锁定的上游 commit
 name: Check
 
 on:
@@ -24,7 +24,8 @@ jobs:
         run: |
           bash -n anytls-exit.sh
           bash -n anytls-padding.sh
-          shellcheck -S warning anytls-exit.sh anytls-padding.sh
+          bash -n ss2022-exit.sh
+          shellcheck -S warning anytls-exit.sh anytls-padding.sh ss2022-exit.sh
 
       - name: Generated schemes pass validation
         run: |
