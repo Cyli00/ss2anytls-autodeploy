@@ -181,6 +181,19 @@ stop=8                             # 只处理第 0 ~ 7 个包
 
 定长分片（`lo == hi`）和超过 1400 字节的分片只给出警告。
 
+### 拒绝 UDP 443（QUIC）
+
+AnyTLS 用 TCP 承载 UDP。QUIC 自带重传和拥塞控制，再套进 TCP 里，一丢包就容易变慢。所以补丁版服务端默认拒绝目标端口为 443 的 UDP（[`patches/anytls-go-reject-quic.patch`](patches/anytls-go-reject-quic.patch)）：浏览器等不到回应，会自动改用 TCP，并在一段时间内不再尝试 QUIC。在服务端拦截，所以 mihomo 等客户端不需要任何改动。
+
+```bash
+REJECT_QUIC=0 bash anytls-exit.sh    # 放行
+REJECT_QUIC=1 bash anytls-exit.sh    # 拒绝（默认）
+```
+
+- 需要使用只走 UDP 443 的应用时（例如监听在 443 端口的 WireGuard 或 Hysteria 2），请放行。
+- 设置保存在 `/etc/anytls/config.env` 的 `REJECT_QUIC` 中，重装时沿用。也可以直接改这个值，再执行 `systemctl restart anytls-server`。
+- 上游原版不支持，QUIC 会照常转发；安装结束时会提示。
+
 ### 服务器上的文件
 
 | 路径 | 说明 |
@@ -201,7 +214,7 @@ stop=8                             # 只处理第 0 ~ 7 个包
 
 1. 同时修改 workflow 中的 `ANYTLS_REF` 和 `ANYTLS_SHA`（新 tag 对应的 commit）
 2. 同步修改 `anytls-exit.sh` 中的 `PATCHED_RELEASE_TAG`
-3. 开 PR：[`check.yml`](.github/workflows/check.yml) 会检查补丁能否应用到新 commit、内嵌工具是否与 `anytls-padding.sh` 一致，并跑 shellcheck
+3. 开 PR：[`check.yml`](.github/workflows/check.yml) 会检查补丁能否应用到新 commit 并通过编译和测试、内嵌工具是否与 `anytls-padding.sh` 一致，并跑 shellcheck
 4. 合并到 main 后，CI 会自动构建并发布新的 Release
 
 修改 `anytls-padding.sh` 时，记得同步更新 `anytls-exit.sh` 中 `PADDING_TOOL_EOF` 之间的内嵌副本，两者必须逐字节一致（`check.yml` 会检查）。

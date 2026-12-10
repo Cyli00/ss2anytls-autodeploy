@@ -1,4 +1,4 @@
-# 构建带 SIGHUP 热加载补丁的 anytls-server，发布到本仓库 Release，
+# 构建打上 patches/ 全部补丁的 anytls-server，发布到本仓库 Release，
 # 供 anytls-exit.sh 下载。升级上游版本时：同时修改 ANYTLS_REF 与 ANYTLS_SHA，
 # 并同步修改 anytls-exit.sh 中的 PATCHED_RELEASE_TAG。
 name: Build anytls-server (reload patch)
@@ -8,7 +8,7 @@ on:
   push:
     branches: [main]
     paths:
-      - patches/anytls-go-sighup-reload.patch
+      - patches/anytls-go-*.patch
       - .github/workflows/build-anytls-reload.yml
 
 permissions:
@@ -46,9 +46,9 @@ jobs:
             exit 1
           fi
 
-      - name: Apply patch
+      - name: Apply patches
         working-directory: upstream
-        run: git apply --verbose ../patches/anytls-go-sighup-reload.patch
+        run: git apply --verbose ../patches/anytls-go-*.patch
 
       - uses: actions/setup-go@v5
         with:
@@ -63,11 +63,13 @@ jobs:
             out="../dist/anytls-server-linux-$arch"
             CGO_ENABLED=0 GOOS=linux GOARCH=$arch \
               go build -trimpath -ldflags "-s -w" -o "$out" ./cmd/server
-            # 安装脚本靠这个字符串判断二进制是否支持热加载
-            if ! grep -qa 'nothing to reload' "$out"; then
-              echo "::error::$out is missing the reload marker"
-              exit 1
-            fi
+            # 安装脚本靠这两个字符串判断二进制是否支持热加载、能否拒绝 UDP 443
+            for marker in 'nothing to reload' 'REJECT_QUIC'; do
+              if ! grep -qa "$marker" "$out"; then
+                echo "::error::$out is missing the marker: $marker"
+                exit 1
+              fi
+            done
           done
           cd ../dist
           sha256sum anytls-server-linux-* > sha256sums.txt
@@ -85,7 +87,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="anytls-go-${ANYTLS_REF}-reload"
-          notes="anytls-go ${ANYTLS_REF} (${ANYTLS_SHA}) + patches/anytls-go-sighup-reload.patch (SIGHUP 热加载 padding scheme)"
+          notes="anytls-go ${ANYTLS_REF} (${ANYTLS_SHA}) + patches/ (SIGHUP 热加载 padding scheme，可拒绝 UDP 443)"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" dist/* --title "$tag" --notes "$notes"
             exit 0

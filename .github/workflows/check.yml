@@ -1,4 +1,5 @@
-# 轻量检查：内嵌工具与 anytls-padding.sh 一致、脚本语法与 shellcheck（含 ss2022-exit.sh）、补丁能应用到锁定的上游 commit
+# 轻量检查：内嵌工具与 anytls-padding.sh 一致、脚本语法与 shellcheck（含 ss2022-exit.sh）、
+# 补丁能应用到锁定的上游 commit 并通过编译和测试
 name: Check
 
 on:
@@ -34,10 +35,22 @@ jobs:
             bash anytls-padding.sh validate /tmp/s.txt
           done
 
-      - name: Patch applies to pinned upstream commit
+      - name: Patches apply to pinned upstream commit
         run: |
           sha=$(awk '/ANYTLS_SHA:/ {print $2; exit}' .github/workflows/build-anytls-reload.yml)
           git init -q /tmp/upstream
           git -C /tmp/upstream fetch -q --depth 1 https://github.com/anytls/anytls-go.git "$sha"
           git -C /tmp/upstream checkout -q FETCH_HEAD
-          git -C /tmp/upstream apply --check "$PWD/patches/anytls-go-sighup-reload.patch"
+          git -C /tmp/upstream apply --verbose "$PWD"/patches/anytls-go-*.patch
+
+      # 与发布构建用同一个 Go 版本
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: /tmp/upstream/go.mod
+          cache: false
+
+      - name: Patched server builds and passes its tests
+        working-directory: /tmp/upstream
+        run: |
+          go test -v ./cmd/server
+          go build -o /tmp/anytls-server ./cmd/server
