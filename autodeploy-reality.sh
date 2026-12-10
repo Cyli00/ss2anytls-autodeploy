@@ -84,13 +84,21 @@ install_dependencies() {
         print_success "Sing-box 已安装 ($(sing-box version 2>/dev/null | head -n1))"
     else
         print_info "安装 Sing-box..."
+        local had_config=0
+        [ -s "$SB_CONFIG" ] && had_config=1
         if curl -fsSL https://sing-box.app/install.sh | sh; then
             print_success "Sing-box 安装完成"
+            # 安装前没有配置，那么现在这份就是安装包自带的示例。清空后由初始化步骤写入本脚本自己的配置
+            if [ "$had_config" -eq 0 ] && [ -f "$SB_CONFIG" ]; then
+                : > "$SB_CONFIG"
+            fi
         else
             print_error "安装失败！请检查网络连接或手动安装"
             exit 1
         fi
     fi
+
+    remove_sample_inbound
 }
 
 gen_ss2022_key() { openssl rand -base64 16; }
@@ -207,6 +215,28 @@ apply_config_update() {
         rm -f "$tmp"
         print_error "替换 sing-box 配置失败"
         exit 1
+    fi
+}
+
+# sing-box 安装包自带的 config.json 是一份示例，里面有个监听 [::]:8080 的 Shadowsocks 入站。
+# 它的密码写死在安装包里、所有机器都一样，留着它等于开放代理，所以发现就移除。
+# 只删没有 tag 且使用这两个密码的入站（1.12 起 / 1.11 及以前），本脚本添加的线路都有 tag，不受影响
+remove_sample_inbound() {
+    local sample='select(.tag == null and (.password == "Gn1JUS14bLUHgv1cWDDp4A==" or .password == "8JCsPssfgS8tiRwiMlhARg=="))'
+    if ! jq -e ".inbounds[]? | $sample" "$SB_CONFIG" >/dev/null 2>&1; then
+        return 0
+    fi
+
+    apply_config_update "del(.inbounds[] | $sample)"
+    print_warn "已移除 sing-box 安装包自带的示例入站（8080 端口，密码公开，等于开放代理）"
+
+    # 服务正在运行时，重启之后 8080 才会真正关闭
+    if systemctl is-active --quiet sing-box.service; then
+        if sing-box check -C "$(dirname "$SB_CONFIG")" && systemctl restart sing-box.service; then
+            print_success "已重启 sing-box，其他线路的端口和密码不变"
+        else
+            print_error "sing-box 未能重启，示例入站可能仍在运行！请修复配置后执行：systemctl restart sing-box"
+        fi
     fi
 }
 
@@ -590,6 +620,8 @@ logic_B() {
 
 check_root
 show_banner
+# 放在菜单之前：已部署的机器只要运行一次脚本就会处理，不需要再添加线路
+remove_sample_inbound
 echo -e "Select Mode:\n 1. (Relay) - Add Route\n 2. (Exit) - Setup VLESS+Reality"
 read -p "Choice [1/2]: " choice
 case "$choice" in 1) logic_B ;; 2) logic_C ;; *) exit 1 ;; esac

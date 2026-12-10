@@ -54,6 +54,21 @@ bash autodeploy.sh
 - 自动检测端口和 Tag 冲突，支持覆盖
 - 输出 URI 一键导入链接
 
+### 安全提示：sing-box 自带的示例入站
+
+sing-box 的安装包自带一份示例配置，里面有一个监听 8080 端口的 Shadowsocks 入站，**密码写死在安装包里，所有机器都一样**。旧版的 `autodeploy.sh` 和 `autodeploy-reality.sh` 会把线路追加到这份配置里，示例入站也就一直开着：只要防火墙放行了 8080，任何人都能拿这台机器当代理。脚本自己添加的线路不受影响，它们的密码都是随机生成的。
+
+现在两个脚本都会处理：
+
+- **新机器**：不再沿用示例配置。
+- **已部署的机器**：下载最新的脚本运行一次。显示菜单之前就会自动移除示例入站并重启 sing-box，看到菜单后直接回车退出即可。其他线路的端口和密码不变。
+
+检查是否已经关闭（没有输出就是已关闭）：
+
+```bash
+ss -lntp | grep ':8080 .*sing-box'
+```
+
 ## SS-2022 出口端（ss2022-exit.sh）
 
 在 C 端用 [shadowsocks-rust](https://github.com/shadowsocks/shadowsocks-rust) 的 `ssserver` 提供 SS-2022 入站，B → C 之间走 SS-2022 而不是 AnyTLS。
