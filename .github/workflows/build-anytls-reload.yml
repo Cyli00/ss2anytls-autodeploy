@@ -87,7 +87,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           tag="anytls-go-${ANYTLS_REF}-reload"
-          notes="anytls-go ${ANYTLS_REF} (${ANYTLS_SHA}) + patches/ (SIGHUP 热加载 padding scheme，可拒绝 UDP 443)"
+          notes="anytls-go ${ANYTLS_REF} (${ANYTLS_SHA}) + patches/ (SIGHUP 热加载 padding scheme，可拒绝 UDP 443，ECDSA P-256 自签证书)"
           if ! gh release view "$tag" >/dev/null 2>&1; then
             gh release create "$tag" dist/* --title "$tag" --notes "$notes"
             exit 0

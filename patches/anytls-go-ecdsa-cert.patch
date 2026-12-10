@@ -1,0 +1,35 @@
+diff --git a/util/mkcert.go b/util/mkcert.go
+index c4897ec..edd0510 100644
+--- a/util/mkcert.go
++++ b/util/mkcert.go
+@@ -1,8 +1,9 @@
+ package util
+ 
+ import (
++	"crypto/ecdsa"
++	"crypto/elliptic"
+ 	"crypto/rand"
+-	"crypto/rsa"
+ 	"crypto/tls"
+ 	"crypto/x509"
+ 	"crypto/x509/pkix"
+@@ -15,7 +16,9 @@ func GenerateKeyPair(timeFunc func() time.Time, serverName string) (*tls.Certifi
+ 	if timeFunc == nil {
+ 		timeFunc = time.Now
+ 	}
+-	key, err := rsa.GenerateKey(rand.Reader, 2048)
++	// ECDSA P-256: signing costs far less CPU than RSA-2048 on every handshake,
++	// and key generation no longer delays startup on small machines.
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -27,7 +30,7 @@ func GenerateKeyPair(timeFunc func() time.Time, serverName string) (*tls.Certifi
+ 		SerialNumber:          serialNumber,
+ 		NotBefore:             timeFunc().Add(time.Hour * -1),
+ 		NotAfter:              timeFunc().Add(time.Hour),
+-		KeyUsage:              x509.KeyUsageKeyEncipherment | x509.KeyUsageDigitalSignature,
++		KeyUsage:              x509.KeyUsageDigitalSignature,
+ 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+ 		BasicConstraintsValid: true,
+ 		Subject: pkix.Name{

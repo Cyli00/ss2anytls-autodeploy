@@ -54,3 +54,12 @@ jobs:
         run: |
           go test -v ./cmd/server
           go build -o /tmp/anytls-server ./cmd/server
+
+      - name: Patched server serves an ECDSA certificate
+        run: |
+          /tmp/anytls-server -l 127.0.0.1:8443 -p test-password &
+          server=$!
+          sleep 2
+          openssl s_client -connect 127.0.0.1:8443 </dev/null 2>/dev/null | openssl x509 -noout -text | tee /tmp/cert.txt
+          grep -q 'ASN1 OID: prime256v1' /tmp/cert.txt
+          kill "$server"

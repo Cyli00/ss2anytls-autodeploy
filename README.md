@@ -207,6 +207,7 @@ REJECT_QUIC=1 bash anytls-exit.sh    # 拒绝（默认）
 ### 注意事项
 
 - 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建：上游源码按 commit SHA 锁定，两个架构都检查热加载标记，只有 main 分支会发布到本仓库 Release `anytls-go-v0.0.13-reload`。安装时会校验 sha256。下载失败或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
+- 补丁版的自签证书是 ECDSA P-256（[`patches/anytls-go-ecdsa-cert.patch`](patches/anytls-go-ecdsa-cert.patch)），上游原版是 RSA-2048。换证书只降低每次握手的 CPU 开销，对小机器或大量新建连接才有意义，不影响传输速度。
 - 上游原版收到 SIGHUP 会直接退出，systemd 也不会自动拉起，所以只有补丁版的服务才配置了 `ExecReload`。
 - B 端 sing-box 重启后，第一个会话仍使用默认 scheme，被服务端纠正后才会更新。这是协议本身的设计。
 
