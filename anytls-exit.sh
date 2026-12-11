@@ -25,6 +25,8 @@ CONF_FILE="$CONF_DIR/config.env"
 SERVICE_NAME="anytls-server"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 NODE_NAME="anytls-exit"
+# 1 = 拒绝 UDP 443 (QUIC)，0 = 放行；未指定时沿用 config.env，默认 1。只有补丁版支持
+REJECT_QUIC="${REJECT_QUIC:-}"
 
 # padding scheme 轮换
 SELF_REPO="Cyli00/ss2anytls-autodeploy"
@@ -305,6 +307,14 @@ prompt_config() {
         exit 1
     fi
 
+    # 服务端从环境变量读取 REJECT_QUIC，由 systemd 的 EnvironmentFile 传入
+    REJECT_QUIC="${REJECT_QUIC:-$(read_conf REJECT_QUIC)}"
+    REJECT_QUIC="${REJECT_QUIC:-1}"
+    if [[ ! "$REJECT_QUIC" =~ ^[01]$ ]]; then
+        print_error "REJECT_QUIC 只能是 1（拒绝 UDP 443）或 0（放行）"
+        exit 1
+    fi
+
     resolve_rotate_settings
     prompt_padding_mode
 }
@@ -373,6 +383,7 @@ write_config() {
     cat > "$CONF_FILE" <<EOF
 LISTEN_PORT=${LISTEN_PORT}
 PASSWORD=${PASSWORD}
+REJECT_QUIC=${REJECT_QUIC}
 PADDING_MODE=${PADDING_MODE}
 ROTATE_TIMES="${ROTATE_TIMES}"
 ROTATE_TZ="${ROTATE_TZ}"
@@ -941,6 +952,13 @@ do_install() {
     show_info
     if [[ "$BINARY_KIND" == "upstream" ]]; then
         print_warn "当前为上游原版 anytls-server：padding 轮换时会 restart，现有连接会断开"
+    fi
+    if [[ "$REJECT_QUIC" == "1" ]]; then
+        if grep -qa 'REJECT_QUIC' "$BIN_PATH" 2>/dev/null; then
+            print_info "已拒绝 UDP 443 (QUIC)，浏览器会改用 TCP；需要放行时运行：REJECT_QUIC=0 bash $0"
+        else
+            print_warn "当前 anytls-server 不支持拒绝 UDP 443，QUIC 会照常转发"
+        fi
     fi
     print_warn "云厂商的安全组/防火墙也需放行 TCP ${LISTEN_PORT}"
     print_warn "管理命令：bash $0 {info|status|log|padding|rotate|uninstall}"

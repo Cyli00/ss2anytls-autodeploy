@@ -181,6 +181,19 @@ stop=8                             # 只处理第 0 ~ 7 个包
 
 定长分片（`lo == hi`）和超过 1400 字节的分片只给出警告。
 
+### 拒绝 UDP 443（QUIC）
+
+AnyTLS 用 TCP 承载 UDP。QUIC 自带重传和拥塞控制，再套进 TCP 里，一丢包就容易变慢。所以补丁版服务端默认拒绝目标端口为 443 的 UDP（[`patches/anytls-go-reject-quic.patch`](patches/anytls-go-reject-quic.patch)）：浏览器等不到回应，会自动改用 TCP，并在一段时间内不再尝试 QUIC。在服务端拦截，所以 mihomo 等客户端不需要任何改动。
+
+```bash
+REJECT_QUIC=0 bash anytls-exit.sh    # 放行
+REJECT_QUIC=1 bash anytls-exit.sh    # 拒绝（默认）
+```
+
+- 需要使用只走 UDP 443 的应用时（例如监听在 443 端口的 WireGuard 或 Hysteria 2），请放行。
+- 设置保存在 `/etc/anytls/config.env` 的 `REJECT_QUIC` 中，重装时沿用。也可以直接改这个值，再执行 `systemctl restart anytls-server`。
+- 上游原版不支持，QUIC 会照常转发；安装结束时会提示。
+
 ### 服务器上的文件
 
 | 路径 | 说明 |
@@ -194,6 +207,7 @@ stop=8                             # 只处理第 0 ~ 7 个包
 ### 注意事项
 
 - 补丁版二进制由 [`.github/workflows/build-anytls-reload.yml`](.github/workflows/build-anytls-reload.yml) 构建：上游源码按 commit SHA 锁定，两个架构都检查热加载标记，只有 main 分支会发布到本仓库 Release `anytls-go-v0.0.13-reload`。安装时会校验 sha256。下载失败或指定了 `ANYTLS_VERSION` 时，会退回上游原版，此时轮换改为 restart，**现有连接会断开**。`bash anytls-exit.sh padding` 会显示当前是哪种。
+- 补丁版的自签证书是 ECDSA P-256（[`patches/anytls-go-ecdsa-cert.patch`](patches/anytls-go-ecdsa-cert.patch)），上游原版是 RSA-2048。换证书只降低每次握手的 CPU 开销，对小机器或大量新建连接才有意义，不影响传输速度。
 - 上游原版收到 SIGHUP 会直接退出，systemd 也不会自动拉起，所以只有补丁版的服务才配置了 `ExecReload`。
 - B 端 sing-box 重启后，第一个会话仍使用默认 scheme，被服务端纠正后才会更新。这是协议本身的设计。
 
@@ -201,7 +215,7 @@ stop=8                             # 只处理第 0 ~ 7 个包
 
 1. 同时修改 workflow 中的 `ANYTLS_REF` 和 `ANYTLS_SHA`（新 tag 对应的 commit）
 2. 同步修改 `anytls-exit.sh` 中的 `PATCHED_RELEASE_TAG`
-3. 开 PR：[`check.yml`](.github/workflows/check.yml) 会检查补丁能否应用到新 commit、内嵌工具是否与 `anytls-padding.sh` 一致，并跑 shellcheck
+3. 开 PR：[`check.yml`](.github/workflows/check.yml) 会检查补丁能否应用到新 commit 并通过编译和测试、内嵌工具是否与 `anytls-padding.sh` 一致，并跑 shellcheck
 4. 合并到 main 后，CI 会自动构建并发布新的 Release
 
 修改 `anytls-padding.sh` 时，记得同步更新 `anytls-exit.sh` 中 `PADDING_TOOL_EOF` 之间的内嵌副本，两者必须逐字节一致（`check.yml` 会检查）。

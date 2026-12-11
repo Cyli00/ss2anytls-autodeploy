@@ -1,0 +1,131 @@
+diff --git a/cmd/server/outbound_tcp.go b/cmd/server/outbound_tcp.go
+index c5bcaab..3b0b25a 100644
+--- a/cmd/server/outbound_tcp.go
++++ b/cmd/server/outbound_tcp.go
+@@ -4,6 +4,7 @@ import (
+ 	"anytls/proxy"
+ 	"context"
+ 	"net"
++	"os"
+ 
+ 	"github.com/sagernet/sing/common/bufio"
+ 	E "github.com/sagernet/sing/common/exceptions"
+@@ -13,6 +14,17 @@ import (
+ 	"github.com/sirupsen/logrus"
+ )
+ 
++// rejectQUIC refuses UDP to port 443 when REJECT_QUIC=1 is set. AnyTLS carries
++// UDP over TCP, where QUIC tends to be slower than the plain TCP connection that
++// browsers fall back to when QUIC gets no answer.
++var rejectQUIC = os.Getenv("REJECT_QUIC") == "1"
++
++func init() {
++	if rejectQUIC {
++		logrus.Infoln("[Server] Rejecting UDP 443 (QUIC)")
++	}
++}
++
+ func proxyOutboundTCP(ctx context.Context, conn net.Conn, destination M.Socksaddr) error {
+ 	c, err := proxy.SystemDialer.DialContext(ctx, "tcp", destination.String())
+ 	if err != nil {
+@@ -36,6 +48,14 @@ func proxyOutboundUoT(ctx context.Context, conn net.Conn, destination M.Socksadd
+ 		return err
+ 	}
+ 
++	// Clients open one stream per local UDP socket and name its first destination
++	// here. Only this stream is refused, the session stays usable.
++	if rejectQUIC && request.Destination.Port == 443 {
++		err = E.New("UDP 443 is rejected by the server")
++		logrus.Debugln("proxyOutboundUoT:", request.Destination, err)
++		return E.Errors(err, N.ReportHandshakeFailure(conn, err))
++	}
++
+ 	c, err := net.ListenPacket("udp", "")
+ 	if err != nil {
+ 		logrus.Debugln("proxyOutboundUoT ListenPacket:", err)
+diff --git a/cmd/server/outbound_tcp_test.go b/cmd/server/outbound_tcp_test.go
+new file mode 100644
+index 0000000..9512fb0
+--- /dev/null
++++ b/cmd/server/outbound_tcp_test.go
+@@ -0,0 +1,80 @@
++package main
++
++import (
++	"context"
++	"net"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/sing/common/uot"
++)
++
++// reportConn records the handshake result that the server sends to the client.
++type reportConn struct {
++	net.Conn
++	result chan error
++}
++
++func (c *reportConn) HandshakeSuccess() error          { c.result <- nil; return nil }
++func (c *reportConn) HandshakeFailure(err error) error { c.result <- err; return nil }
++
++// sendUDP sends a packet to addr the way clients do and returns the server's answer.
++func sendUDP(t *testing.T, addr net.Addr) (net.PacketConn, error) {
++	client, server := net.Pipe()
++	t.Cleanup(func() {
++		client.Close()
++		server.Close()
++	})
++	conn := &reportConn{server, make(chan error, 1)}
++	go proxyOutboundUoT(context.Background(), conn, M.Socksaddr{})
++
++	pc := bufio.NewNetPacketConn(uot.NewLazyConn(client, uot.Request{Destination: M.SocksaddrFromNet(addr)}))
++	go pc.WriteTo([]byte("ping"), addr)
++	select {
++	case err := <-conn.result:
++		return pc, err
++	case <-time.After(5 * time.Second):
++		t.Fatal("the server did not answer")
++		return nil, nil
++	}
++}
++
++func TestRejectQUIC(t *testing.T) {
++	echo, err := net.ListenPacket("udp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer echo.Close()
++	go func() {
++		b := make([]byte, 64)
++		for {
++			n, from, err := echo.ReadFrom(b)
++			if err != nil {
++				return
++			}
++			echo.WriteTo(b[:n], from)
++		}
++	}()
++	quic := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 443}
++
++	rejectQUIC = true
++	if _, err := sendUDP(t, quic); err == nil {
++		t.Error("UDP 443 was accepted with REJECT_QUIC=1")
++	}
++	pc, err := sendUDP(t, echo.LocalAddr())
++	if err != nil {
++		t.Fatal("other UDP ports must keep working:", err)
++	}
++	b := make([]byte, 64)
++	pc.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if n, _, err := pc.ReadFrom(b); err != nil || string(b[:n]) != "ping" {
++		t.Errorf("UDP echo failed: %q %v", b[:n], err)
++	}
++
++	rejectQUIC = false
++	if _, err := sendUDP(t, quic); err != nil {
++		t.Error("UDP 443 was rejected without REJECT_QUIC=1:", err)
++	}
++}
