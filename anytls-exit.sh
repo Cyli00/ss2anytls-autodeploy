@@ -37,8 +37,11 @@ POOL_DIR="$CONF_DIR/padding-pool"
 ROTATE_UNIT="anytls-padding-rotate"
 ROTATE_SERVICE_FILE="/etc/systemd/system/${ROTATE_UNIT}.service"
 ROTATE_TIMER_FILE="/etc/systemd/system/${ROTATE_UNIT}.timer"
-ROTATE_TIMES="${ROTATE_TIMES:-}"     # 空格分隔的 HH:MM；未指定时沿用 config.env，再退回默认值
+# 轮换时间：未指定时沿用 config.env，再退回默认值
+ROTATE_INTERVAL="${ROTATE_INTERVAL:-}"   # 每隔多少分钟轮换一次，优先于 ROTATE_TIMES
+ROTATE_TIMES="${ROTATE_TIMES:-}"         # 固定时间点，空格分隔的 HH:MM
 ROTATE_TZ="${ROTATE_TZ:-}"
+DEFAULT_ROTATE_INTERVAL="30"
 DEFAULT_ROTATE_TIMES="06:00 15:00"
 DEFAULT_ROTATE_TZ="Asia/Shanghai"
 
@@ -319,14 +322,45 @@ prompt_config() {
     prompt_padding_mode
 }
 
+# 是否按间隔轮换。上游原版不支持热加载，每次轮换都要 restart、断开所有连接，
+# 所以原版一律按固定时间点轮换；config.env 里的间隔设置保留，装回补丁版后自动恢复
+use_interval() {
+    [[ -n "$ROTATE_INTERVAL" && "$BINARY_KIND" == "patched" ]]
+}
+
+rotate_desc() {
+    if use_interval; then
+        echo "每 ${ROTATE_INTERVAL} 分钟"
+    else
+        echo "每天 ${ROTATE_TIMES// /、} ${ROTATE_TZ}"
+    fi
+}
+
 # 轮换时间与时区：环境变量 > config.env 中的旧值 > 默认值，并做严格校验
 resolve_rotate_settings() {
     local -a times
-    local t
-    ROTATE_TIMES="${ROTATE_TIMES:-$(read_conf ROTATE_TIMES | tr -d '"')}"
-    ROTATE_TIMES="${ROTATE_TIMES:-$DEFAULT_ROTATE_TIMES}"
+    local t old_interval old_times
+    old_interval=$(read_conf ROTATE_INTERVAL | tr -d '"')
+    old_times=$(read_conf ROTATE_TIMES | tr -d '"')
+
+    # 只传 ROTATE_TIMES 表示改回固定时间点；都没传就沿用旧设置，从未设置过才用默认间隔
+    if [[ -z "$ROTATE_INTERVAL" && -z "$ROTATE_TIMES" ]]; then
+        ROTATE_INTERVAL="$old_interval"
+        [[ -z "$old_interval" && -z "$old_times" ]] && ROTATE_INTERVAL="$DEFAULT_ROTATE_INTERVAL"
+    fi
+    ROTATE_TIMES="${ROTATE_TIMES:-${old_times:-$DEFAULT_ROTATE_TIMES}}"
     ROTATE_TZ="${ROTATE_TZ:-$(read_conf ROTATE_TZ | tr -d '"')}"
     ROTATE_TZ="${ROTATE_TZ:-$DEFAULT_ROTATE_TZ}"
+
+    if [[ -n "$ROTATE_INTERVAL" ]]; then
+        if [[ ! "$ROTATE_INTERVAL" =~ ^[1-9][0-9]{0,3}$ ]] || (( ROTATE_INTERVAL < 5 || ROTATE_INTERVAL > 1440 )); then
+            print_error "ROTATE_INTERVAL 无效：'${ROTATE_INTERVAL}'（单位为分钟，5 ~ 1440 的整数）"
+            exit 1
+        fi
+        if ! use_interval; then
+            print_warn "上游原版每次轮换都会断开现有连接，改为固定时间点轮换（装上补丁版后恢复每 ${ROTATE_INTERVAL} 分钟）"
+        fi
+    fi
 
     read -ra times <<< "$ROTATE_TIMES"
     if (( ${#times[@]} == 0 )); then
@@ -341,6 +375,8 @@ resolve_rotate_settings() {
     done
     ROTATE_TIMES="${times[*]}"
 
+    # 按间隔轮换用不到时区
+    use_interval && return 0
     # 拼错的时区（如 Asia/ShangHai）或缺少 tzdata 时，GNU date 会静默按 UTC 计算，必须在这里拦住
     if [[ "$ROTATE_TZ" != "UTC" ]]; then
         if [[ ! "$ROTATE_TZ" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ ]] \
@@ -360,7 +396,7 @@ prompt_padding_mode() {
 
     if [[ -z "$PADDING_MODE" ]]; then
         [[ "$old_mode" == "pool" ]] && def=2 || def=1
-        echo -e "   Padding scheme 轮换模式 (每天 ${ROTATE_TIMES// /、} ${ROTATE_TZ})："
+        echo -e "   Padding scheme 轮换模式 ($(rotate_desc))："
         echo -e "     [1] random - 每次随机生成新 scheme"
         echo -e "     [2] pool   - 本机生成 5 份固定 scheme 轮流使用"
         read -rp "   请选择 [默认 ${def}]: " choice
@@ -385,6 +421,7 @@ LISTEN_PORT=${LISTEN_PORT}
 PASSWORD=${PASSWORD}
 REJECT_QUIC=${REJECT_QUIC}
 PADDING_MODE=${PADDING_MODE}
+ROTATE_INTERVAL=${ROTATE_INTERVAL}
 ROTATE_TIMES="${ROTATE_TIMES}"
 ROTATE_TZ="${ROTATE_TZ}"
 EOF
@@ -808,8 +845,16 @@ build_on_calendar() {
 }
 
 write_rotate_timer() {
-    local calendars
-    calendars=$(build_on_calendar) || exit 1
+    local schedule label
+    if use_interval; then
+        # 从 timer 启动起计时，与整点和时区无关；开机后先等满一个间隔，不需要补跑
+        schedule="OnActiveSec=${ROTATE_INTERVAL}min"$'\n'"OnUnitActiveSec=${ROTATE_INTERVAL}min"
+        label="every ${ROTATE_INTERVAL}min"
+    else
+        schedule=$(build_on_calendar) || exit 1
+        schedule+=$'\nPersistent=true'
+        label="${ROTATE_TIMES} ${ROTATE_TZ}"
+    fi
 
     cat > "$ROTATE_SERVICE_FILE" <<EOF
 [Unit]
@@ -823,11 +868,10 @@ EOF
 
     cat > "$ROTATE_TIMER_FILE" <<EOF
 [Unit]
-Description=Rotate AnyTLS padding scheme (${ROTATE_TIMES} ${ROTATE_TZ})
+Description=Rotate AnyTLS padding scheme (${label})
 
 [Timer]
-${calendars}
-Persistent=true
+${schedule}
 
 [Install]
 WantedBy=timers.target
@@ -836,7 +880,7 @@ EOF
     # restart 而不是 enable --now：重装时已运行的 timer 也会立即采用新时间表
     if systemctl enable "${ROTATE_UNIT}.timer" >/dev/null 2>&1 \
         && systemctl restart "${ROTATE_UNIT}.timer" >/dev/null 2>&1; then
-        print_success "padding 轮换定时器已启用 (${ROTATE_TIMES} ${ROTATE_TZ})"
+        print_success "padding 轮换定时器已启用 ($(rotate_desc))"
     else
         print_warn "padding 轮换定时器启用失败，请检查：systemctl status ${ROTATE_UNIT}.timer"
     fi

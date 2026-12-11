@@ -101,7 +101,7 @@ bash ss2022-exit.sh uninstall
 
 ## 出口端 padding scheme 定时轮换（anytls-exit.sh）
 
-AnyTLS 用 padding scheme 控制每个会话开头若干个包的长度，以掩盖"TLS 套 TLS"的特征。上游默认的 scheme 是公开的，而且含有定长包（例如认证包恒为 64 字节）。`anytls-exit.sh` 默认每天 **06:00 和 15:00（北京时间）** 自动更换一次。
+AnyTLS 用 padding scheme 控制每个会话开头若干个包的长度，以掩盖"TLS 套 TLS"的特征。上游默认的 scheme 是公开的，而且含有定长包（例如认证包恒为 64 字节）。`anytls-exit.sh` 默认**每 30 分钟**自动更换一次，也可以改为每天固定时间点。
 
 ```bash
 curl -O https://raw.githubusercontent.com/Cyli00/ss2anytls-autodeploy/refs/heads/main/anytls-exit.sh
@@ -110,10 +110,10 @@ bash anytls-exit.sh            # 安装 / 重装（保留端口、密码和当�
 
 ### 工作原理
 
-- **只需要更新服务端。** 客户端每次新建会话都会上报自己当前 scheme 的 md5，服务端发现不一致，就通过 `cmdUpdatePaddingScheme` 下发新方案，之后的新会话都会使用它。B 端 sing-box 不需要任何改动。
+- **只需要更新服务端。** 客户端每次新建会话都会上报自己当前 scheme 的 md5，服务端发现不一致，就通过 `cmdUpdatePaddingScheme` 下发新方案，之后的新会话都会使用它。B 端 sing-box、直连 C 端的 mihomo 都不需要任何改动，轮换频率也不受客户端限制。
 - **轮换不断连。** 安装的是本仓库 CI 构建的 anytls-go（上游 v0.0.13 + [`patches/anytls-go-sighup-reload.patch`](patches/anytls-go-sighup-reload.patch)），收到 SIGHUP 时热加载 scheme 文件，已建立的连接不受影响。相比之下，sing-box 的 reload 会关闭并重建整个实例，所有连接都会断开。
 - **出错不生效。** 每份新 scheme 都先经过严格校验，不合格就保留当前 scheme；之后才写入文件并热加载。
-- **开机补跑也安全。** timer 设了 `Persistent=true`，停机错过的轮换会在开机后补跑。为防止 SIGHUP 在服务刚启动、还没注册信号处理器时到达：补丁把信号注册放在 `main()` 第一行；轮换前会等服务进程至少运行 3 秒；服务配置了 `RestartForceExitStatus=SIGHUP`，万一被 SIGHUP 终止也会被自动拉起。
+- **开机补跑也安全。** 按固定时间点轮换时，timer 设了 `Persistent=true`，停机错过的轮换会在开机后补跑。为防止 SIGHUP 在服务刚启动、还没注册信号处理器时到达：补丁把信号注册放在 `main()` 第一行；轮换前会等服务进程至少运行 3 秒；服务配置了 `RestartForceExitStatus=SIGHUP`，万一被 SIGHUP 终止也会被自动拉起。
 - **定时与手动轮换不会冲突。** `rotate` 和 `pool` 用 `flock` 串行执行。
 
 ### 管理命令
@@ -146,12 +146,17 @@ anytls-padding pool [N]        # 重新生成 N 份固定 scheme（pool 模式�
 
 ### 自定义轮换时间
 
+二选一，重新运行安装即可切换：
+
 ```bash
-ROTATE_TIMES="06:00 15:00" ROTATE_TZ=Asia/Shanghai bash anytls-exit.sh
+ROTATE_INTERVAL=30 bash anytls-exit.sh                                    # 每隔 30 分钟（默认）
+ROTATE_TIMES="06:00 15:00" ROTATE_TZ=Asia/Shanghai bash anytls-exit.sh    # 每天固定时间点
 ```
 
+- 设置会保存到 `config.env`，以后重装时如果没有再传这些变量，会沿用上次的值。所以**早先按 06:00 / 15:00 安装的 C 端，需要带上 `ROTATE_INTERVAL=30` 重新运行一次**才会改为每 30 分钟。
+- `ROTATE_INTERVAL` 的单位是分钟，取 5 ~ 1440 的整数。从 timer 启动时开始计时，不对齐整点，也与时区无关。
+- 按间隔轮换需要补丁版的热加载。退回上游原版时，每次轮换都会断开现有连接，所以会自动改用固定时间点；间隔设置仍然保留，装回补丁版后恢复。
 - `ROTATE_TIMES` 是空格分隔的 `HH:MM`（24 小时制）；`ROTATE_TZ` 必须是 `UTC` 或 `/usr/share/zoneinfo/` 下存在的时区名。格式不对或时区拼错（例如 `Asia/ShangHai`）会直接报错退出，不会悄悄按 UTC 计算。
-- 设置会保存到 `config.env`，以后重装时如果没有再传这两个变量，会沿用上次的值。
 - 时区写进 systemd timer（`OnCalendar=... Asia/Shanghai`）。老版本 systemd 不支持时区写法时，会换算成服务器本地时间；遇到夏令时切换，需要重新运行安装。
 
 ### scheme 格式与随机生成规则
@@ -198,7 +203,7 @@ REJECT_QUIC=1 bash anytls-exit.sh    # 拒绝（默认）
 
 | 路径 | 说明 |
 | --- | --- |
-| `/etc/anytls/config.env` | 端口、密码、`PADDING_MODE`、`ROTATE_TIMES`、`ROTATE_TZ`（权限 600） |
+| `/etc/anytls/config.env` | 端口、密码、`PADDING_MODE`、`ROTATE_INTERVAL`、`ROTATE_TIMES`、`ROTATE_TZ`（权限 600） |
 | `/etc/anytls/padding.txt` | 当前生效的 scheme，权限 644 以便 nobody 读取（`padding.prev.txt` 为上一份） |
 | `/etc/anytls/padding-pool/` | pool 模式的固定 scheme |
 | `/usr/local/bin/anytls-padding` | 生成 / 校验 / 轮换工具 |
