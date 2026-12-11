@@ -11,6 +11,78 @@ permissions:
   contents: read
 
 jobs:
+  # sing-box 安装包自带一个密码公开的示例入站（8080 端口）。用最新的安装包和真实的 systemd 确认：
+  # 两个脚本在新机器和已部署的机器上都会去掉它。以后安装包换了示例密码，这里会失败提醒
+  sing-box-sample-inbound:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [autodeploy.sh, autodeploy-reality.sh]
+    env:
+      SCRIPT: ${{ matrix.script }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Syntax and shellcheck
+        run: |
+          bash -n "$SCRIPT"
+          shellcheck -S warning "$SCRIPT"
+
+      - name: Fetch the latest sing-box package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download -R SagerNet/sing-box -p 'sing-box_*_linux_amd64.deb' -D /tmp
+          dpkg-deb --fsys-tarfile /tmp/sing-box_*_linux_amd64.deb | tar -xOf - ./etc/sing-box/config.json | tee /tmp/sample.json
+          # 官方安装脚本要查 GitHub API，在共享 runner 上容易被限流，换成直接安装刚下载的同一个包
+          sudo tee /usr/local/bin/curl >/dev/null <<'EOF'
+          #!/bin/sh
+          case "$*" in
+            *sing-box.app/install.sh*) echo 'dpkg -i /tmp/sing-box_*_linux_amd64.deb' ;;
+            *) exec /usr/bin/curl "$@" ;;
+          esac
+          EOF
+          sudo chmod +x /usr/local/bin/curl
+
+      - name: Sample inbound is gone on new and existing servers
+        run: |
+          config=/etc/sing-box/config.json
+          listening() { ss -lntH "sport = :$1" | grep -q .; }
+          # 末尾的 198.51.100.1 是公网 IP，自动获取失败时才会读到
+          run() { printf '%s\n' "$@" 198.51.100.1 | sudo bash "$SCRIPT"; }
+          expect_clean() {
+            sleep 2
+            systemctl is-active sing-box
+            listening 20001
+            listening 20002
+            if listening 8080; then echo "::error::8080 is still open"; exit 1; fi
+            sudo jq -e '[.inbounds[].listen_port] == [20001, 20002]' "$config"
+          }
+
+          echo "== 新机器：先后用 B、C 模式各加一条"
+          if [ "$SCRIPT" = autodeploy.sh ]; then
+            run 1 203.0.113.1 8443 test-password '' 20001 b ''
+            run 2 20002 '' c
+          else
+            run 1 203.0.113.1 8443 bf000d23-0752-40b4-affe-68f7707a9661 www.microsoft.com \
+              jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0 0123456789abcdef '' 20001 b ''
+            run 2 20002 '' '' c
+          fi
+          expect_clean
+
+          echo "== 已部署的机器：还原成旧脚本留下的样子，确认 8080 真的开着"
+          sudo cat "$config" > /tmp/clean.json
+          jq -s '.[0].inbounds = .[1].inbounds + .[0].inbounds | .[0]' /tmp/clean.json /tmp/sample.json | sudo tee "$config" >/dev/null
+          sudo systemctl restart sing-box
+          sleep 2
+          listening 8080
+
+          echo "== 运行脚本，在菜单处直接回车退出"
+          echo | sudo bash "$SCRIPT" || true
+          expect_clean
+          sudo cat "$config" | jq -S . | diff - <(jq -S . /tmp/clean.json)
+
   check:
     runs-on: ubuntu-latest
     steps:
